@@ -25,6 +25,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <iterator>
+
 
 #include "absl/container/btree_set.h"
 #include "absl/log/log.h"
@@ -32,12 +34,13 @@
 #include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/types/span.h"
+#include "absl/flags/flag.h"
 #include "Eigen/Dense"
 #include "Eigen/Eigenvalues"
 #include "yggdrasil_decision_forests/dataset/data_spec.pb.h"
 #include "yggdrasil_decision_forests/dataset/types.h"
 #include "yggdrasil_decision_forests/dataset/vertical_dataset.h"
+#include "yggdrasil_decision_forests/dataset/vertical_dataset_io.h"
 #include "yggdrasil_decision_forests/learner/abstract_learner.pb.h"
 #include "yggdrasil_decision_forests/learner/decision_tree/decision_tree.pb.h"
 #include "yggdrasil_decision_forests/learner/decision_tree/label.h"
@@ -49,6 +52,24 @@
 #include "yggdrasil_decision_forests/utils/parallel_chrono.h"
 #include <fstream>
 #include <iomanip>
+#include <cuda_runtime.h>
+#include <curand_kernel.h>
+#include <cublas_v2.h>
+#include <thrust/sort.h>
+#include <thrust/device_vector.h>
+#include <thrust/host_vector.h>
+#include <thrust/copy.h>
+#include <thrust/execution_policy.h>
+#include <thrust/device_ptr.h>
+//#include "yggdrasil_decision_forests/learner/decision_tree/thrust.hpp"
+#include "yggdrasil_decision_forests/learner/decision_tree/randomprojection.hpp"
+// #include "yggdrasil_decision_forests/learner/decision_tree/gpu_init.hpp"
+// #include "yggdrasil_decision_forests/learner/decision_tree/exactsplit.hpp"
+//#include "yggdrasil_decision_forests/learner/decision_tree/equalwidthsplit.hpp"
+#include "absl/flags/flag.h"
+#include "absl/flags/declare.h"
+ABSL_DECLARE_FLAG(int, computation_method);
+ABSL_DECLARE_FLAG(int, GPU_usage);
 
 
 #ifndef PRINT_PROJECTION_MATRICES_FLAG
@@ -56,12 +77,23 @@
 #endif
 
 #ifndef ALLOW_EMPTY_PROJECTIONS_FLAG
-  #define ALLOW_EMPTY_PROJECTIONS_FLAG 1 // By default, match Treeple, which skips those projections
+  #define ALLOW_EMPTY_PROJECTIONS_FLAG 0 // By default, match Treeple, which skips those projections
 #endif
 
 #ifndef SLOW_SAMPLE_PROJECTIONS_FLAG
   #define SLOW_SAMPLE_PROJECTIONS_FLAG 0
 #endif
+
+#define CUDA_CHECK(call)                                                      \
+    do {                                                                      \
+        cudaError_t _status = (call);                                         \
+        if (_status != cudaSuccess) {                                         \
+            std::cerr << "CUDA ERROR: " << cudaGetErrorString(_status)        \
+                      << " (code " << _status << ") "                         \
+                      << "in " << __FILE__ << ':' << __LINE__ << std::endl;   \
+            std::exit(EXIT_FAILURE);                                          \
+        }                                                                     \
+    } while (0)
 
 
 namespace yggdrasil_decision_forests {
@@ -149,9 +181,12 @@ int GetNumProjections(const proto::DecisionTreeTrainingConfig& dt_config,
                 num_numerical_features,
                 dt_config.sparse_oblique_split().num_projections_exponent()));
 
-  return std::max(std::min(target_num_projections, max_num_projections),
+  return std::max(std::min(10000, max_num_projections),
                   min_num_projections);
 }
+
+
+
 
 // Ariel - Main Loop over Projections
 template <typename LabelStats>
@@ -162,7 +197,7 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
     const model::proto::TrainingConfig& config,
     const model::proto::TrainingConfigLinking& config_link,
     const proto::DecisionTreeTrainingConfig& dt_config,
-    const proto::Node& parent,
+    const proto::Node& parent, //depth infor potentially
     const InternalTrainConfig& internal_config,
     const LabelStats& label_stats,
     const std::optional<int>& override_num_projections,
@@ -170,6 +205,8 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
     proto::NodeCondition* best_condition,
     utils::RandomEngine* random,
     SplitterPerThreadCache* cache) {
+
+
 
   /* #region Initializations */
 
@@ -195,6 +232,7 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
 
   const auto selected_labels = ExtractLabels(label_stats, selected_examples);
 
+
   std::vector<float> selected_weights;
   if (!weights.empty()) {
     selected_weights = Extract(weights, selected_examples);
@@ -219,9 +257,7 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
   if constexpr (PRINT_PROJECTION_MATRICES) {
     projection_buffer.reserve(num_projections);
   }
-
   if constexpr (HARD_CODE_1000_PROJECTIONS) { num_projections = 1000; }
-
   /* #endregion */
 
   proto::DecisionTreeTrainingConfig new_dt_config = dt_config; // TODO pick better name
@@ -238,14 +274,143 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
       new_dt_config.mutable_numerical_split()->set_num_candidates(256);
     }
   }
+  
+  int use_GPU = 0; //0-CPU, 1-GPU
+  if (selected_examples.size() < 16384) {
+    use_GPU = 0; //Use CPU for small nodes);
+  }
+  else {
+    use_GPU = 1; //Use GPU for large nodes
+  }
+  use_GPU = absl::GetFlag(FLAGS_GPU_usage);
 
-  // std::cout << "Num Projections: " << num_projections << std::endl;
+  const int comp_method = absl::GetFlag(FLAGS_computation_method); //0-Entropy, 1-Gini
+    // if (comp_method == 0) {
+    //     LOG(INFO) << std::endl << "Using Entropy as comparison method";
+    // } else {
+    //     LOG(INFO) << std::endl << "Using Gini as comparison method";
+    // }
 
+    //Call GPU once per depth not per node - next step
+    //Change selected examples - next step
+    //Each nod in the tree, 
+    //1st implementation 
+    //move the data to gpu here
+    //selected_examples
+    //labels
+    //train_dataset
+    ///////////////////////////////////////////////////////////////////////////////////////
+
+    ////////////////GPU Initialization/////////////////////////////////////////
+    // auto startInit = std::chrono::high_resolution_clock::now();
+    //GpuInit();   // change default if you like
+    // auto endInit = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> init_duration = endInit - startInit;
+    // printf("Init Time taken: %f ms\n", init_duration.count());
+    ///////////////////////////////////////////////////////////////////////////
+    
+    
+    std::vector<std::vector<int>> projection_col_idx;//Stores column indices per projection for GPU function
+    std::vector<std::vector<float>> projection_weights;//Stores weights per column per projection for GPU function
+    std::vector<Projection> current_projections;
+    if (use_GPU == 1 ) {
+      CUDA_CHECK(cudaGetLastError()); // Check for any errors during initialization
+      ///////////////////////////////////////////////////////////////////////////////////////
+      using clock = std::chrono::steady_clock; 
+      using d_milli = std::chrono::duration<double, std::milli>;
+      ///Get CPU Sample and Apply Projections Loop///////////////////////////////////////
+      // auto startSample = clock::now();
+
+      for (int proj_idx = 0; proj_idx < num_projections; ++proj_idx) {
+          int8_t monotonic = 0;
+          SampleProjection(config_link.numerical_features(), dt_config,
+                          train_dataset.data_spec(), config_link, projection_density,
+                          &current_projection, &monotonic, random);
+          if (!current_projection.empty()) {
+              current_projections.push_back(current_projection);
+
+              projection_col_idx.emplace_back();
+              projection_weights.emplace_back();
+              for (const auto& feat : current_projection) {
+                  projection_col_idx.back().push_back(feat.attribute_idx);
+                  projection_weights.back().push_back(feat.weight);
+
+              }        
+          }
+      } 
+      // auto endSample = clock::now();
+      // std::chrono::duration<double, std::milli> sample_duration = endSample - startSample;
+      // std::cout << "Sample Projection Time taken: " << sample_duration.count() << " ms" << std::endl;
+    }
+  //   ///////////////////////////////////////////////////////////////////////////////////////
+  
+  //     /////////////////////////////////Start of CPU Loop//////////////////////////////////////////\
+  
+  // /* #region ---------- MAIN LOOP with GPU part ------------------ */
+
+      // int best_proj0 = -1; 
+      // float cpu_best_gain = -1.0f;
+
+      // for (int proj_idx = 0; proj_idx < projection_col_idx.size(); ++proj_idx) {
+      //   int8_t monotonic = 0;
+
+      //     if constexpr (ALLOW_EMPTY_PROJECTIONS) {
+      //         // Skip empty projections, like Treeple
+      //       if (projection_col_idx[proj_idx].empty()) continue;}
+      //       RETURN_IF_ERROR( // ApplyProjection
+      //         projection_evaluator.Evaluate(current_projections[proj_idx], selected_examples, &projection_values)
+      //       );
+
+      //     ASSIGN_OR_RETURN(
+      //         const auto split_result,
+      //         EvaluateProjection(dt_config, label_stats, dense_example_idxs, selected_weights,
+      //                             selected_labels, projection_values, internal_config,//change to gpu_projection_values
+      //                             current_projections[proj_idx].front().attribute_idx, //change to projection_col_idx
+      //                             constraints, monotonic,
+      //                             best_condition, cache, random// random needed for Histogramming
+      //                           ));
+      //         if (split_result == SplitSearchResult::kBetterSplitFound) {
+      //             best_projection = current_projections[proj_idx];
+      //             best_threshold = best_condition->condition().higher_condition().threshold();
+      //             best_proj0 = proj_idx;
+      //             cpu_best_gain = best_condition->split_score();
+
+      //         }
+      // }
+      
+      //         LOG(INFO) << "\n"
+      //           << "Best condition selected CPU:\n"
+      //           << best_condition->DebugString();
+
+      //printf("CPU New Best Projection at proj idx: %d with threshold %f and best gain %f\n", best_proj0, best_threshold, cpu_best_gain);       
+
+        
+      
+      // auto endCPU = clock::now();
+      // d_milli cpu_duration {0.0};
+      // cpu_duration = endCPU - startCPU;
+      // std::cout << "CPU Total Time taken: " << (cpu_duration.count() + sample_duration.count()) << " ms" << std::endl;
+
+      // printf("CPU Best Projection: %d\n", best_proj0);
+      // printf("CPU Best Threshold: %f\n", best_threshold);
+      // LOG(INFO) << "\n"
+      //           << "Best condition selected CPU:\n"
+      //           << best_condition->DebugString();
+
+
+      // /* #endregion */
+  
+      /////////////////////////////////End of CPU Loop//////////////////////////////////////////
+
+      /////////////////////////////////////////////////////////////////////////////////////
+  if (use_GPU == 0) {
+  //std::cout << "Using CPU" << " Split Method " << dt_config.numerical_split().type() << " Examples Size " << selected_examples.nrow() << std::endl;
   /* #region ----------  MAIN LOOP  ------------------ */
+  //auto startCPU = std::chrono::high_resolution_clock::now();
   for (int proj_idx = 0; proj_idx < num_projections; ++proj_idx) {
       int8_t monotonic = 0;
 
-      SampleProjection(config_link.numerical_features(), new_dt_config,
+      SampleProjection(config_link.numerical_features(), dt_config,
                       train_dataset.data_spec(), config_link, projection_density,
                       &current_projection, &monotonic, random);
 
@@ -257,10 +422,12 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
           buf.emplace_back(feat.attribute_idx, feat.weight);
         }
       }
-
       if constexpr (ALLOW_EMPTY_PROJECTIONS) {
         // Skip empty projections, like Treeple
-        if (current_projection.empty()) continue;
+        if (current_projection.empty()) {
+          printf("Skipped empty projection\n");
+          continue;
+        }
       }
 
       RETURN_IF_ERROR( // ApplyProjection
@@ -269,7 +436,7 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
 
       ASSIGN_OR_RETURN(
           const auto split_result,
-          EvaluateProjection(new_dt_config, label_stats, dense_example_idxs, selected_weights,
+          EvaluateProjection(dt_config, label_stats, dense_example_idxs, selected_weights,
                             selected_labels, projection_values, internal_config,
                             current_projection.front().attribute_idx,
                             constraints, monotonic,
@@ -281,7 +448,290 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
         best_threshold = best_condition->condition().higher_condition().threshold();
       }
     }
+    // LOG(INFO) << "\n" << "Best condition selected CPU:\n" << best_condition->DebugString();
+  }
+        
   /* #endregion */
+  
+ ///////////////////////////////////////////////////////////////////////////////////////// 
+
+ 
+      //////////////////////////////////////////////////////////////////////////////////////////
+  if (use_GPU == 1) {
+    //auto startTotal = clock::now();
+
+
+    //////////////////////////////////////Node Data Prep - Malloc and Memcpy///////////////////////
+    // auto startNode = std::chrono::high_resolution_clock::now();
+
+    //// Important variables///////////////////
+    UnsignedExampleIdx* d_selected_examples;
+    float* d_col_add_projected = nullptr;
+    ////////////////////////////////////////
+
+    const int num_proj = projection_col_idx.size();
+    const int num_total_rows = train_dataset.nrow();
+    const int num_rows = selected_examples.size();
+
+    CUDA_CHECK(cudaMalloc(&d_selected_examples, selected_examples.size() * sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemcpy(d_selected_examples, selected_examples.data(), selected_examples.size() * sizeof(unsigned int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc(&d_col_add_projected, selected_examples.size() * projection_col_idx.size() * sizeof(float))); //num_rows * num_proj
+    
+    // auto endNode = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> node_duration = endNode - startNode;
+    // printf("GPU Per Node Memcpy / Malloc Time taken: %f ms\n", node_duration.count());
+    //////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+    ///////////////////////////////GPU Apply Projections Loop///////////////////////////////////////
+    
+    // auto startApply = std::chrono::high_resolution_clock::now();
+    bool verbose = false; 
+    double elapsed_apply_time = 0.0;
+    float* d_min_vals = nullptr;
+    float* d_max_vals = nullptr;
+    float* d_bin_widths = nullptr;
+    int split_method = dt_config.numerical_split().type(); //0-Exact, 1-Equal Width Histogram
+    //std::cout << "GPU Using Split Method: " << split_method <<  << " Examples Size " << selected_examples.nrow() << std::endl; //Equal Width = 1, Exact = 0
+    ApplyProjectionColumnADD(yggdrasil_decision_forests::dataset::d_global_flat_data,
+                            d_selected_examples,//selected examples indices
+                            d_col_add_projected,
+                            &d_min_vals,
+                            &d_max_vals,
+                            &d_bin_widths,
+                            projection_col_idx,
+                            projection_weights,
+                            num_rows,  //num_selected_examples_row
+                            num_proj, 
+                            num_total_rows,
+                            &elapsed_apply_time,
+                            split_method, 
+                            verbose);
+    // auto endApplyProj = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> applyproj_duration = endApplyProj - startApply;
+    // printf("GPU Apply Projection Total Time taken: %f ms\n", applyproj_duration.count());
+
+    ////////////////////////////////////////////////////////////////////////////////////////////////////////
+    if (dt_config.numerical_split().type() == proto::NumericalSplit::HISTOGRAM_EQUAL_WIDTH || 
+        dt_config.numerical_split().type() == proto::NumericalSplit::HISTOGRAM_RANDOM) {
+
+          std::vector<float> h_min_vals(num_proj);
+          std::vector<float> h_max_vals(num_proj);
+          CUDA_CHECK(cudaMemcpy(h_min_vals.data(), d_min_vals, num_proj * sizeof(float), cudaMemcpyDeviceToHost));
+          CUDA_CHECK(cudaMemcpy(h_max_vals.data(), d_max_vals, num_proj * sizeof(float), cudaMemcpyDeviceToHost));    
+
+        
+          int* d_prefix_0 = nullptr;
+          int* d_prefix_1 = nullptr;
+          int* d_prefix_2 = nullptr;
+          float* d_candidate_splits = nullptr;
+          const int num_bins = dt_config.numerical_split().num_candidates(); // YDF convention
+          const int ydf_bins = num_bins + 1;// YDF convention
+
+        auto startTotal = std::chrono::steady_clock::now();
+        if (dt_config.numerical_split().type() == proto::NumericalSplit::HISTOGRAM_RANDOM) {
+          auto &rng = *random;                 // reference to the engine
+          RandomHistogram(d_col_add_projected, //attributes
+                          d_selected_examples, //selected examples
+                          yggdrasil_decision_forests::dataset::d_global_labels_data,
+                          h_min_vals.data(),
+                          h_max_vals.data(),
+                          &d_prefix_0,
+                          &d_prefix_1,
+                          &d_prefix_2,
+                          &d_candidate_splits,
+                          num_rows, //selected_examples.size()
+                          num_bins,
+                          num_proj,
+                          rng
+                          );
+          }
+         
+
+
+    /////////////////////Equal Width Histogram Split Evaluation on GPU//////////////////////////
+
+      if (dt_config.numerical_split().type() == proto::NumericalSplit::HISTOGRAM_EQUAL_WIDTH) {
+            // auto startEval = std::chrono::high_resolution_clock::now();
+            // auto startHist = std::chrono::high_resolution_clock::now();
+
+            EqualWidthHistogram(d_col_add_projected, 
+                                d_selected_examples,
+                                yggdrasil_decision_forests::dataset::d_global_labels_data,
+                                d_min_vals,
+                                d_max_vals,
+                                h_min_vals.data(), 
+                                h_max_vals.data(),
+                                d_bin_widths,
+                                &d_prefix_0,
+                                &d_prefix_1,
+                                &d_prefix_2,
+                                num_rows,
+                                ydf_bins,
+                                num_proj
+                                );
+        }
+        // auto endHist = std::chrono::high_resolution_clock::now();
+        // std::chrono::duration<double, std::milli> hist_duration = endHist - startHist;
+        // printf("GPU Equal Width Histogram Building Time taken: %f ms\n", hist_duration.count());
+
+      /////////////////////////Equal Width Split Evaluation from Histograms///////////////////////////
+
+      // auto startEqualWidth = std::chrono::high_resolution_clock::now();
+      int h_best_bin_out = -1;  
+      float h_best_threshold_out = NAN;
+      float h_best_gain_out = -INFINITY;
+      int h_num_pos_examples_out = -1;
+      int best_proj = -1;
+      double elapsed_ms = 0.0;
+      bool verbose = false;
+      HistogramSplit(d_prefix_2, //From YDF convention, Label 2 == 0
+                      d_prefix_1, //From YDF convention, Label 1 == 1
+                      d_prefix_0, //From YDF convention, Label 0 == 2
+                      d_candidate_splits,
+                      d_min_vals,
+                      h_min_vals.data(),
+                      d_max_vals,
+                      d_bin_widths,
+                      num_proj,
+                      ydf_bins,
+                      num_rows,
+                      &best_proj,
+                      &h_best_bin_out,
+                      &h_best_gain_out,
+                      &h_best_threshold_out,
+                      &h_num_pos_examples_out,
+                      &elapsed_ms,
+                      verbose,
+                      comp_method,  // Evaluate splits from histograms
+                      split_method);
+        auto endTotal = std::chrono::steady_clock::now();
+        std::chrono::duration<double, std::milli> total_duration = endTotal - startTotal;
+        std::cout << "GPU Histogram Total Time taken: " << total_duration.count() << " ms" << std::endl;
+
+      if (h_best_gain_out > 0.0f) {  
+          best_projection = current_projections[best_proj];
+          best_threshold = h_best_threshold_out;
+          best_condition->mutable_condition()->mutable_higher_condition()->set_threshold(h_best_threshold_out);
+          best_condition->set_attribute(best_projection.front().attribute_idx);
+          best_condition->set_num_training_examples_with_weight(selected_examples.size());
+          best_condition->set_num_training_examples_without_weight(selected_examples.size());
+          best_condition->set_num_pos_training_examples_with_weight(h_num_pos_examples_out);
+          best_condition->set_num_pos_training_examples_without_weight(h_num_pos_examples_out);
+          best_condition->set_split_score(h_best_gain_out);
+          best_condition->set_na_value(true); //missing go to the right child
+      }
+      else {
+          //std::cout<<"No Valid Split Found Equal Width"<<std::endl;
+          best_condition->Clear();
+      }
+      // auto endEqualWidth = std::chrono::high_resolution_clock::now();
+      // std::chrono::duration<double, std::milli> equal_width_duration = endEqualWidth - startEqualWidth;
+      // printf("GPU Equal Width Split Time taken: %f ms\n", equal_width_duration.count());
+
+      // auto endEval = std::chrono::high_resolution_clock::now();
+      // std::chrono::duration<double, std::milli> eval_duration = endEval - startEval;
+      // printf("GPU Equal Width Histogram + Split Time taken: %f ms\n", eval_duration.count());
+    }
+    
+    /////////////////////////////////Exact Split Evaluation on GPU//////////////////////////////////////////
+    if (dt_config.numerical_split().type() == proto::NumericalSplit::EXACT) {
+        // auto startEval = std::chrono::high_resolution_clock::now();
+        // auto startSort = std::chrono::high_resolution_clock::now();
+        //Sort projected values and row indices through d_col_add_projected and d_selected_examples
+        unsigned int* d_row_ids = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_row_ids, num_rows * num_proj * sizeof(unsigned int)));
+        ThrustSortIndicesOnly(d_col_add_projected, d_row_ids, d_selected_examples, selected_examples.size(), projection_col_idx.size()); 
+        //Sort projected values and row indices through d_col_add_projected and d_selected_examples
+        // auto endSort = std::chrono::high_resolution_clock::now();
+        // std::chrono::duration<double, std::milli> sort_duration = endSort - startSort;
+        // printf("GPU Exact Sort Total Time taken: %f ms\n", sort_duration.count());
+
+        // auto startSplit = std::chrono::high_resolution_clock::now();
+        int h_best_split_out = -1;
+        float h_best_threshold_out = NAN;
+        float h_best_gain_out = -INFINITY;
+        int best_proj = -1;
+        double elapsed_ms = 0.0;
+        bool verbose = false;
+        ExactSplit(d_row_ids, //Sorted Indices
+                    yggdrasil_decision_forests::dataset::d_global_labels_data, 
+                    &h_best_gain_out, 
+                    &h_best_split_out,
+                    &h_best_threshold_out,
+                    &best_proj, 
+                    num_rows,
+                    num_proj,
+                    d_col_add_projected,
+                    &elapsed_ms,
+                    verbose,
+                    comp_method
+                    );
+        // auto endSplit = std::chrono::high_resolution_clock::now();
+        // std::chrono::duration<double, std::milli> split_duration = endSplit - startSplit;
+        // printf("GPU Exact Split Total Time taken: %f ms\n", split_duration.count());
+
+        // if (h_best_split_out == -1) {
+          // printf("Best Split Exact at Node Size: %d\n", h_best_split_out);
+          // printf("Best Projection Exact : %d\n", best_proj);
+          // printf("GPU Exact Best Projection: %d\n", best_proj);
+          // printf("GPU Exact Best Threshold: %f\n", h_best_threshold_out);
+          // printf("GPU Exact Best Split: %d\n", h_best_split_out);
+          // printf("GPU Exact Best Gain: %f\n", h_best_gain_out);
+        // }
+        
+        if (h_best_gain_out > 0.0f) {               
+            best_projection = current_projections[best_proj];
+            best_threshold = h_best_threshold_out;
+            best_condition->mutable_condition()->mutable_higher_condition()->set_threshold(h_best_threshold_out);
+            best_condition->set_attribute(best_projection.front().attribute_idx);
+            best_condition->set_num_training_examples_with_weight(selected_examples.size());
+            best_condition->set_num_training_examples_without_weight(selected_examples.size());
+            best_condition->set_num_pos_training_examples_with_weight(selected_examples.size() - h_best_split_out);
+            best_condition->set_num_pos_training_examples_without_weight(selected_examples.size() - h_best_split_out);
+            best_condition->set_split_score(h_best_gain_out);
+            best_condition->set_na_value(false); //missing go to the right child
+            //std::cout<<"Split Score Exact GPU: "<<h_best_gain_out<<std::endl;
+        }
+        else {
+            //std::cout<<"No Valid Split Found Exact"<<std::endl;
+            best_condition->Clear();
+        }
+
+        // LOG(INFO) << "\n" 
+        //       << "Best condition selected GPU Exact:\n"
+        //       << best_condition->DebugString();
+
+        // auto endEval = std::chrono::high_resolution_clock::now();
+        // std::chrono::duration<double, std::milli> eval_duration = endEval - startEval;
+        // printf("GPU Eval Projection Total Time taken Exact: %f ms\n", eval_duration.count());
+
+    }
+///////////////////////////////////////////////////////////////////////////////////////////////////////////   
+  
+// ///////////////////////////////////////////////////////////////////////////////////////////////////////////
+// auto endTotal = clock::now();
+// d_milli total_duration {0.0};
+// total_duration = endTotal - startTotal;
+// std::cout << "Num Examples: " << selected_examples.size() << std::endl;
+// std::cout << "GPU Total Time taken: " << total_duration.count() + sample_duration.count() << " ms" << std::endl;
+//std::cout << "CPU Time / GPU Time Ratio: " << (cpu_duration.count() + sample_duration.count()) / (total_duration.count() + sample_duration.count()) << std::endl;
+
+  }
+    //////////////////////////////////////Free Malloced Memory/////////////////////////////////////////
+
+
+    //////////////////////////////////////////////////////////////////////////////////////////////////
+
+//std::cout << std::endl;
+// LOG(INFO) << "\n" 
+//               << "Best condition selected GPU Equal Width:\n"
+//               << best_condition->DebugString();
+
+////////////////////////////////////////////////////////////////////////////////////
+
+
+
 
   /* #region update Best Threshold & Projection */
 
@@ -313,10 +763,10 @@ absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
 
   /* #endregion */
 }
-
+    
 struct ScoreAndThreshold {
   float score;
-  float threhsold;
+  float threshold;
 };
 
 
@@ -704,6 +1154,7 @@ absl::StatusOr<bool> FindBestConditionMHLDObliqueTemplate(
   std::vector<proto::NodeCondition> round_conditions;
 
   float global_best_score = best_condition->split_score();
+  printf("Initial global best score: %f\n", global_best_score);
   bool found_better_global = false;
 
   const int num_rounds =

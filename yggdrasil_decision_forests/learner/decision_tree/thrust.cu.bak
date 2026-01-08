@@ -1,0 +1,85 @@
+#include <thrust/sort.h>
+#include <thrust/device_vector.h>
+#include <thrust/host_vector.h>
+#include <thrust/copy.h>
+#include <thrust/execution_policy.h>
+#include <thrust/device_ptr.h>
+#include <iostream>
+#include <cuda_runtime.h>
+#include <chrono>
+#include "thrust.hpp"
+__global__ void warmup1() {}
+
+
+
+void ThrustSortIndicesOnly(float* d_proj_values, unsigned int* d_row_ids, int num_rows, int num_proj) {
+    warmup1<<<1, 1>>>();
+
+    // unsigned int* d_row_ids;
+
+    // cudaMalloc((void**)&d_row_ids, num_rows * num_proj * sizeof(unsigned int));
+    // cudaMemcpy(d_row_ids, h_row_ids, num_rows * num_proj * sizeof(unsigned int), cudaMemcpyHostToDevice);
+   
+    auto start = std::chrono::high_resolution_clock::now();
+    // for (int k = 0; k < num_proj; ++k) {
+    //     int offset = k * num_rows;
+
+    //     // Slice projection and row ID segment
+    //     thrust::device_ptr<float> proj_ptr = thrust::device_pointer_cast(d_proj_values + offset);
+    //     thrust::device_ptr<unsigned int>   ids_ptr  = thrust::device_pointer_cast(d_row_ids + offset);
+
+    //     // Sort row IDs by comparing projected values
+    //     thrust::stable_sort(ids_ptr, ids_ptr + num_rows,
+    //         [=] __device__ (int i, int j) {
+    //             return proj_ptr[i] < proj_ptr[j];
+    //         });
+    // }
+    for (int k = 0; k < num_proj; ++k)
+    {
+        const int offset = k * num_rows;
+
+        // keys  : projection values
+        thrust::device_ptr<float>        keys_begin (d_proj_values + offset);
+        // values: the row indices we want to permute with the keys
+        thrust::device_ptr<unsigned int> vals_begin (d_row_ids + offset);
+
+        // stable_sort the keys; move the indices with them
+        thrust::stable_sort_by_key(keys_begin,
+                                   keys_begin + num_rows,
+                                   vals_begin);
+    }
+
+
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> elapsed = end - start;
+    printf("ThrustSortIndicesOnly elapsed time: %f ms\n", elapsed.count());  
+
+    // Copy back sorted values and row ids to host for verification (optional)
+    /*thrust::host_vector<float> h_values(num_rows * num_proj);
+    thrust::host_vector<int> h_row_ids(num_rows * num_proj);
+    thrust::copy(thrust::device, d_proj_values, d_proj_values + num_rows * num_proj, h_values.begin());
+    thrust::copy(thrust::device, d_row_ids, d_row_ids + num_rows * num_proj, h_row_ids.begin());*/
+    //float* h_values = new float[num_rows * num_proj];
+    //int* h_row_ids = new int[num_rows * num_proj];
+    float* h_values = (float*)malloc(num_rows * num_proj * sizeof(float));
+    unsigned int* h_row_ids = (unsigned int*)malloc(num_rows * num_proj * sizeof(unsigned int));
+    cudaMemcpy(h_values, d_proj_values, num_rows * num_proj * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_row_ids, d_row_ids, num_rows * num_proj * sizeof(unsigned int), cudaMemcpyDeviceToHost);
+    // printf("Sorted values and row ids for all projections:\n");
+    // for (int p = 0; p < num_proj; ++p) {
+    //     printf("Projection %d:\n", p);
+    //     for (int r = 0; r < num_rows; ++r) {
+    //         int idx = p * num_rows + r;
+    //         printf("Value: %f, Row ID: %u\n", h_values[idx], h_row_ids[idx]);
+    //     }
+    // }
+
+    free(h_values);
+    free(h_row_ids);
+
+
+    // Free device memory
+    // cudaFree(d_proj_values);
+    // cudaFree(d_row_ids);
+     
+}

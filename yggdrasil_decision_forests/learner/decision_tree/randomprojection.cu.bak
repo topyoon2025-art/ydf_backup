@@ -1,0 +1,1440 @@
+// Online C++ compiler to run C++ program online
+
+
+#include <iostream>
+#include <vector>
+#include <cstdlib>   // for rand()
+#include <ctime>     // for time()
+#include <random>
+#include <cmath>
+#include <cfloat>
+#include <numeric>
+#include <algorithm>
+#include <iomanip>
+#include <vector>
+#include <cuda_runtime.h>
+#include <curand_kernel.h>
+#include <cublas_v2.h>
+#include <cstdint>
+#include <chrono>
+#include <cstring>
+#include "randomprojection.hpp"
+#include <thrust/sort.h>
+#include <thrust/device_vector.h>
+#include <thrust/host_vector.h>
+#include <thrust/copy.h>
+#include <thrust/execution_policy.h>
+#include <thrust/device_ptr.h>
+#include <cub/cub.cuh>
+#include <cub/device/device_scan.cuh>
+#include <vector_types.h>
+#include "absl/container/btree_set.h"
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+
+#define CUDA_CHECK(call)                                                      \
+    do {                                                                      \
+        cudaError_t _status = (call);                                         \
+        if (_status != cudaSuccess) {                                         \
+            std::cerr << "CUDA ERROR: " << cudaGetErrorString(_status)        \
+                      << " (code " << _status << ") "                         \
+                      << "in " << __FILE__ << ':' << __LINE__ << std::endl;   \
+            std::exit(EXIT_FAILURE);                                          \
+        }                                                                     \
+    } while (0)
+
+__global__ void warmup() {
+    // Empty kernel for warm-up
+}
+
+void warmupfunction() {
+    warmup<<<1, 1>>>();
+    cudaDeviceSynchronize();
+}
+
+
+__global__ void ColumnAddProjectionKernel(
+    const float* __restrict__ dataset,
+    const unsigned int* d_selected_examples,                 
+    float* projected, 
+    const int* __restrict__ col_offset, //number of columns per projection  
+    const int* __restrict__ flat_col_data, //flattened column indices for all projections
+    const float* __restrict__ flat_weights, //flattened weights for all projections              
+    const int num_selected_examples,
+    const int num_total_rows,
+    const int num_proj) 
+{
+    int TPB = blockDim.x;  // threads per block
+    
+    int col = blockIdx.y;
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (col >= num_proj || row >= num_selected_examples) return;
+
+    int selected_features_count = col_offset[col + 1] - col_offset[col];
+    int offset = col_offset[col];
+
+    float sum = 0.0f;
+    unsigned int example_idx = d_selected_examples[row];
+
+    for (int i = 0; i < selected_features_count; ++i) {
+        int feature_idx = flat_col_data[offset + i];
+        float weight = flat_weights[offset + i];
+        sum += weight * dataset[feature_idx * num_total_rows + example_idx];
+    }
+
+    projected[col * num_selected_examples + row] = sum;
+}
+
+
+void ApplyProjectionColumnADD (const float* d_flat_data,
+                                const unsigned int* d_selected_examples,//selected examples indices
+                                float* d_col_add_projected,
+                                std::vector<std::vector<int>>& projection_col_idx,
+                                std::vector<std::vector<float>>& projection_weights,
+                                const int num_selected_examples,  //num_rows
+                                const int num_proj, //num_proj
+                                const int num_total_rows,
+                                double* elapsed_apply_ms,
+                                const bool verbose
+                              )
+{
+
+    CUDA_CHECK(cudaGetLastError()); 
+    ////////////////////////Data Preparation for col per projection on Host///////////////////////////
+    auto startDataPrep = std::chrono::high_resolution_clock::now();
+    int result_size = num_selected_examples * num_proj;
+    const int P = static_cast<int>(projection_col_idx.size());
+    std::vector<int> col_per_proj(P); //Number of columns per projection
+    //auto startCPY = std::chrono::high_resolution_clock::now();
+    std::transform(projection_col_idx.begin(), projection_col_idx.end(),
+                col_per_proj.begin(),
+                [](const auto& v) { return static_cast<int>(v.size()); });
+    // auto endCPY = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> cpy_duration = endCPY - startCPY;
+    // printf("Data Processing Col Per Proj Time taken: %f ms\n", cpy_duration.count());
+    ////////////////////////////////////////////////////////////////////////
+
+    //////////////////////exclusive scan to get offsets///////////////////////////
+    std::vector<int> offset(col_per_proj.size() + 1);
+    /*  offset[0] must be 0.  Write the exclusive scan starting at offset[1]. */
+    offset[0] = 0;
+    //auto startScan = std::chrono::high_resolution_clock::now();
+    if (P > 0) {
+        std::inclusive_scan(col_per_proj.begin(),           // first
+                        col_per_proj.end(),             // last (exclusive)
+                        offset.begin() + 1);    
+    }
+    // auto endScan = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> scan_duration = endScan - startScan;
+    // printf("Exclusive Scan Time taken: %f ms\n", scan_duration.count());  
+    ////////////////////////////////////////////////////////////////////////  
+
+    //////////////////////calculate total size for flattening///////////////////////////
+    size_t total_size = 0;
+    //auto startAcc = std::chrono::high_resolution_clock::now();
+    total_size = std::accumulate(
+    projection_col_idx.begin(), projection_col_idx.end(), std::size_t{0},
+    [](std::size_t sum, const auto& v) { return sum + v.size(); }); // Accumulate total size
+    // auto endAcc = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> acc_duration = endAcc - startAcc;
+    // printf("Total Size Accumulate Time taken: %f ms\n", acc_duration.count());
+    //////////////////////////////////////////////////////////////////////////////////////
+
+    ///////////////////////copy and flatten projection data structures///////////////////////////
+    std::vector<int> flat_projection_col_idx(total_size);
+    //auto startMemcpy = std::chrono::high_resolution_clock::now();
+    int* dst = flat_projection_col_idx.data();
+    for (const auto& v : projection_col_idx) {
+        const std::size_t bytes = v.size() * sizeof(int); //Flattening column indices
+        std::memcpy(dst, v.data(), bytes);   // one bulk copy per inner vector
+        dst += v.size();
+    }
+    // auto endMemcpy = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> memcpy_duration = endMemcpy - startMemcpy;
+    // printf("Memcpy Flatten Time taken: %f ms\n", memcpy_duration.count());
+
+    std::vector<float> flat_projection_weights(total_size);
+    //auto startMemcpyW = std::chrono::high_resolution_clock::now();
+    float* dst_w = flat_projection_weights.data();
+    for (const auto& v : projection_weights) {
+        std::memcpy(dst_w, v.data(), v.size() * sizeof(float)); //Flattening weights
+        dst_w += v.size();
+    }
+     
+    // auto endMemcpyW = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> memcpyW_duration = endMemcpyW - startMemcpyW;
+    // printf("Memcpy Flatten Weights Time taken: %f ms\n", memcpyW_duration.count());
+    ///////////////////////////////////////////////////////////////////////////////////////////
+
+    // auto endDataPrep = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> data_prep_duration = endDataPrep - startDataPrep;
+    //printf("Total Data Preparation Time taken in ApplyProjection: %f ms\n", data_prep_duration.count());
+    /////////////////////////////////////////////////End of Data Preparation//////////////////////////////////////
+
+    
+    ///////////////////////GPU Memory Allocation and Copy///////////////////////////  
+    // auto startGPUAlloc = std::chrono::high_resolution_clock::now();
+    int* d_offset = nullptr; 
+    int* d_flat_projection_col_idx = nullptr;
+    float* d_flat_projection_weights = nullptr;
+    CUDA_CHECK(cudaMalloc((void **)&d_offset, offset.size() * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&d_flat_projection_col_idx, flat_projection_col_idx.size() * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&d_flat_projection_weights, flat_projection_weights.size() * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_offset, offset.data(), offset.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_flat_projection_col_idx, flat_projection_col_idx.data(), flat_projection_col_idx.size() * sizeof(int), cudaMemcpyHostToDevice));    
+    CUDA_CHECK(cudaMemcpy(d_flat_projection_weights, flat_projection_weights.data(), flat_projection_weights.size() * sizeof(float), cudaMemcpyHostToDevice));  
+    // auto endGPUAlloc = std::chrono::high_resolution_clock::now();   
+    // std::chrono::duration<double, std::milli> gpualloc_duration = endGPUAlloc - startGPUAlloc;
+    //printf("GPU Allocation and Copy Time taken for ApplyProjection: %f ms\n", gpualloc_duration.count());  
+    // cudaError_t err = cudaGetLastError();
+    // if (err != cudaSuccess) {
+    //     std::cerr << "CUDA ERROR before: " << cudaGetErrorString(err) << std::endl;
+    // }
+    
+    
+
+    // Launch CUDA kernel
+    dim3 blockDim(256);
+    dim3 gridDim((num_selected_examples + blockDim.x - 1) / blockDim.x, num_proj);
+    // auto startKernel = std::chrono::high_resolution_clock::now();
+    
+    ColumnAddProjectionKernel<<<gridDim, blockDim>>>(d_flat_data,
+                                                    d_selected_examples,
+                                                    d_col_add_projected,
+                                                    d_offset,
+                                                    d_flat_projection_col_idx,
+                                                    d_flat_projection_weights,
+                                                    num_selected_examples,
+                                                    num_total_rows,
+                                                    num_proj);
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // auto endKernel = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> kernel_duration = endKernel - startKernel;
+    //printf("GPU Projection Kernel time: %f ms\n", kernel_duration.count()); 
+
+    // cudaError_t err1 = cudaPeekAtLastError();;
+    // if (err1 != cudaSuccess) {
+    //     printf("CUDA ERROR right after ColumnAddProjectionKernel: %s\n", cudaGetErrorString(err1));
+    // }
+    
+    // Free device memory
+    CUDA_CHECK(cudaFree(d_offset));
+    CUDA_CHECK(cudaFree(d_flat_projection_col_idx));
+    CUDA_CHECK(cudaFree(d_flat_projection_weights));
+}
+
+
+__global__ void ComputeMinMaxKernel(
+    const float* __restrict__ d_col_add_projected,
+    float* __restrict__ d_block_min,
+    float* __restrict__ d_block_max,
+    const int num_rows,
+    const int num_proj
+){
+    extern __shared__ float shared[];
+    float* shared_min = shared;
+    float* shared_max = shared + blockDim.x;
+
+    int proj_id = blockIdx.y;
+    int tid     = threadIdx.x;
+    if (proj_id >= num_proj) return;
+
+    int base_idx = proj_id * num_rows;
+
+    float local_min = FLT_MAX;
+    float local_max = -FLT_MAX;
+
+    // strided loop over rows
+    for (int i = blockIdx.x * blockDim.x + tid; i < num_rows; i += gridDim.x * blockDim.x) {
+        float val = d_col_add_projected[base_idx + i];
+        local_min = fminf(local_min, val);
+        local_max = fmaxf(local_max, val);
+    }
+
+    // store per-thread local min/max in shared
+    shared_min[tid] = local_min;
+    shared_max[tid] = local_max;
+    __syncthreads();
+
+    // block-wide reduction
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shared_min[tid] = fminf(shared_min[tid], shared_min[tid + stride]);
+            shared_max[tid] = fmaxf(shared_max[tid], shared_max[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    // write block result
+    if (tid == 0) {
+        int idx = proj_id * gridDim.x + blockIdx.x;
+        d_block_min[idx] = shared_min[0];
+        d_block_max[idx] = shared_max[0];
+    }
+}
+
+__global__ void FinalMinMaxKernel(
+    const float* __restrict__ d_block_min,
+    const float* __restrict__ d_block_max,
+    float* __restrict__ d_min_vals,
+    float* __restrict__ d_max_vals,
+    float* __restrict__ d_bin_widths,
+    const int num_blocks,
+    const int num_proj,
+    const int num_bins
+) {
+    int proj_id = blockIdx.x;
+    if (proj_id >= num_proj) return;
+
+    float min_val = FLT_MAX;
+    float max_val = -FLT_MAX;
+
+    // sequential reduction across all blocks of this projection
+    for (int i = 0; i < num_blocks; ++i) {
+        int idx = proj_id * num_blocks + i;
+        min_val = fminf(min_val, d_block_min[idx]);
+        max_val = fmaxf(max_val, d_block_max[idx]);
+    }
+
+    d_min_vals[proj_id] = min_val;
+    d_max_vals[proj_id] = max_val;
+    d_bin_widths[proj_id] = (max_val > min_val)
+                            ? (max_val - min_val) / (float)num_bins
+                            : 1.0f;
+}
+
+template <int BLOCK_SIZE>
+__global__ void BuildHistogramEqualWidthKernel(
+    const float* __restrict__ d_attributes, //attributes
+    const unsigned int*__restrict__ d_row_indices, //selected examples
+    const unsigned int* __restrict__ d_labels,
+    int* d_hist_class0,          // [num_samples], values 0 or 1
+    int* d_hist_class1,           // [NUM_BINS], count of
+    int* d_hist_class2, 
+    const float* d_min_vals,
+    const float* d_max_vals,
+    const float* d_bin_widths,
+    const int num_rows,
+    const int num_proj,
+    const int num_bins //candidate_splits 256 not 257
+)
+{
+    extern __shared__ int shared_mem[];
+    int proj_id = blockIdx.y;
+    if (proj_id >= num_proj) return;
+  
+    // 1. Put zeroes in shared histogram
+    for (int i = threadIdx.x; i < 3 * (num_bins + 1); i += blockDim.x)
+        shared_mem[i] = 0;
+    __syncthreads();
+
+    float min_val = d_min_vals[proj_id];
+    float max_val = d_max_vals[proj_id];
+    float bin_width = d_bin_widths[proj_id];
+
+    const std::size_t col_offset = std::size_t(proj_id) * num_rows;
+    const int stride = blockDim.x * gridDim.x;
+    const int tid    = threadIdx.x + blockIdx.x * blockDim.x;
+
+    for (int i = tid; i < num_rows; i += stride) {
+        float val   = d_attributes[col_offset + i];      
+        unsigned int   label = d_labels[d_row_indices[i]];  
+     
+        int bin = (val >= max_val - 0.5 * bin_width) //splitting at the last threshold
+                  ? (num_bins)
+                  : round((val - min_val) / bin_width);//have total num_bins + 1
+
+        if (label == 1) {
+            atomicAdd(&shared_mem[num_bins + 1 + bin], 1); 
+        } 
+        else if (label == 2) {
+            atomicAdd(&shared_mem[2 * (num_bins + 1) + bin], 1);
+        }
+        else {
+            atomicAdd(&shared_mem[bin], 1);
+        }
+    }
+    __syncthreads();
+    
+    // //Prefix Sums here
+    // using BlockScanT = cub::BlockScan<int, BLOCK_SIZE + 1>;   // BLOCK_SIZE == blockDim.x
+    // __shared__ typename BlockScanT::TempStorage scan_storage;
+    // // One pointer per class inside shared_mem
+    // int* sh_cls0 = shared_mem;                         // [0 .. num_bins]
+    // int* sh_cls1 = sh_cls0 + (num_bins + 1);           // idem
+    // int* sh_cls2 = sh_cls1 + (num_bins + 1);           // idem
+    // int carry0 = 0, carry1 = 0, carry2 = 0;
+    // for (int base = 0; base < num_bins; base += BLOCK_SIZE) {
+    //     int idx = base + threadIdx.x;
+
+    //     // Load one element from each class (0 when idx is out of range)
+    //     int v0 = (idx <= num_bins) ? sh_cls0[idx] : 0;
+    //     int v1 = (idx <= num_bins) ? sh_cls1[idx] : 0;
+    //     int v2 = (idx <= num_bins) ? sh_cls2[idx] : 0;
+
+    //     // --- class 0 -----------------------------------------------------
+    //     int inclusive, aggregate;
+    //     BlockScanT(scan_storage).InclusiveSum(v0, inclusive, aggregate);
+    //     __syncthreads();
+    //     if (idx <= num_bins) sh_cls0[idx] = inclusive + carry0;
+    //     __syncthreads();
+    //     if (threadIdx.x == BLOCK_SIZE - 1|| idx == num_bins) carry0 += aggregate;
+    //     __syncthreads();
+
+    //     // --- class 1 -----------------------------------------------------
+    //     BlockScanT(scan_storage).InclusiveSum(v1, inclusive, aggregate);
+    //     __syncthreads();
+    //     if (idx <= num_bins) sh_cls1[idx] = inclusive + carry1;
+    //     __syncthreads();
+    //     if (threadIdx.x == BLOCK_SIZE - 1|| idx == num_bins) carry1 += aggregate;
+    //     __syncthreads();
+
+    //     // --- class 2 -----------------------------------------------------
+    //     BlockScanT(scan_storage).InclusiveSum(v2, inclusive, aggregate);
+    //     __syncthreads();
+    //     if (idx <= num_bins) sh_cls2[idx] = inclusive + carry2;
+    //     __syncthreads();
+    //     if (threadIdx.x == BLOCK_SIZE - 1|| idx == num_bins) carry2 += aggregate;
+    //     __syncthreads();
+    // }
+
+    int offset =  proj_id * (num_bins + 1);
+    for (int i = threadIdx.x; i <= num_bins; i += blockDim.x) {
+        atomicAdd(&d_hist_class1[offset + i], shared_mem[num_bins + 1 + i]);
+        atomicAdd(&d_hist_class2[offset + i], shared_mem[2 * (num_bins + 1) + i ]);
+        atomicAdd(&d_hist_class0[offset + i], shared_mem[i]);
+    } 
+}
+
+void EqualWidthHistogram (const float* __restrict__ d_col_add_projected, //attributes
+                          const unsigned int* __restrict__ d_selected_examples, //selected examples
+                          const unsigned int* __restrict__ d_global_labels_data,
+                          float** d_min_vals_out,
+                          float** d_max_vals_out,
+                          float** d_bin_widths_out,
+                          int** d_hist_class0_out,
+                          int** d_hist_class1_out,
+                          int** d_hist_class2_out,
+                          const int num_rows, //selected_examples.size()
+                          const int num_bins,
+                          const int num_proj
+                          )
+    {
+    // auto startWarmup = std::chrono::high_resolution_clock::now();    
+    // warmup<<<1, 1>>>(); // Warmup kernel
+    // cudaDeviceSynchronize();
+    // auto endWarmup = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationWarmup = endWarmup - startWarmup;
+    // printf("GPU Warmup Equal Width Histogram Time taken: %f ms\n", durationWarmup.count());
+
+    const int BLOCK = 256;
+    int grid_x = (num_rows + BLOCK - 1) / BLOCK;
+    const int total_blocks = num_proj * grid_x;
+
+    //////////////////////////Allocate Device Memory/////////////////////////////////////////
+    //auto startAlloc = std::chrono::high_resolution_clock::now();
+    float* d_min_vals;
+    float* d_max_vals;          
+    float* d_bin_widths;
+    CUDA_CHECK(cudaMalloc(&d_min_vals, num_proj * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_max_vals, num_proj * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bin_widths, num_proj * sizeof(float)));
+    *d_min_vals_out = d_min_vals;
+    *d_max_vals_out = d_max_vals;
+    *d_bin_widths_out = d_bin_widths;
+
+    float* d_block_min;
+    float* d_block_max;
+    CUDA_CHECK(cudaMalloc(&d_block_min, total_blocks * sizeof(float)));  // Allocate intermediate buffers
+    CUDA_CHECK(cudaMalloc(&d_block_max, total_blocks * sizeof(float)));  // Allocate intermediate buffers
+
+    int* d_hist_class0;
+    int* d_hist_class1;
+    int* d_hist_class2;
+    CUDA_CHECK(cudaMalloc(&d_hist_class0, num_proj * (num_bins + 1) * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_hist_class1, num_proj * (num_bins + 1) * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_hist_class2, num_proj * (num_bins + 1) * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_hist_class0, 0, num_proj * (num_bins + 1) * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_hist_class1, 0, num_proj * (num_bins + 1) * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_hist_class2, 0, num_proj * (num_bins + 1) * sizeof(int)));
+    *d_hist_class0_out = d_hist_class0;
+    *d_hist_class1_out = d_hist_class1;
+    *d_hist_class2_out = d_hist_class2;
+    // auto endAlloc = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationAlloc = endAlloc - startAlloc;
+    // printf("Elapsed time for device memory allocation Equal Width Histogram binning: %f ms\n", durationAlloc.count());
+    //////////////////////////Allocate Device Memory done/////////////////////////////////////////
+    
+    //////////////////////////ComputeMinMax///////////////////////////////////////////////////////
+    auto startFindMinMax = std::chrono::high_resolution_clock::now();
+    int grid_y = num_proj;
+    dim3 grid(grid_x, grid_y);
+    size_t shmem = 2 * BLOCK * sizeof(float);
+    // auto startA = std::chrono::high_resolution_clock::now();
+    // Launch Pass 1: Find min/max per block per projection
+    ComputeMinMaxKernel<<<grid, BLOCK, shmem>>>(d_col_add_projected,
+                                                d_block_min,
+                                                d_block_max,
+                                                num_rows,
+                                                num_proj);
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // cudaError_t err0 = cudaGetLastError();
+    // cudaDeviceSynchronize();
+    // auto endA = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationA = endA - startA;
+    // printf("Elapsed time for ComputeMinMaxKernel: %f ms\n", durationA.count());
+    // if (err0 != cudaSuccess) {
+    //     printf("Kernel launch failed min/max Equal Width: %s\n", cudaGetErrorString(err0));
+    // };
+    std::vector<float> h_min_vals(num_proj);
+    std::vector<float> h_max_vals(num_proj);
+    std::vector<float> h_bin_widths(num_proj);
+
+    ////ComputeMinMaxKernel done//////////////////////////////////////////////////////////////
+    // Launch Pass 2: final reduction per projection
+    //auto startB = std::chrono::high_resolution_clock::now();
+    FinalMinMaxKernel<<<num_proj, 1>>>(
+        d_block_min,
+        d_block_max,
+        d_min_vals,
+        d_max_vals,
+        d_bin_widths,
+        grid_x,
+        num_proj,
+        num_bins
+    );
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto endFindMinMax = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> durationFindMinMax = endFindMinMax - startFindMinMax;
+    printf("Elapsed time for FindMinMaxKernel Equal Width: %f ms\n", durationFindMinMax.count());
+
+    cudaMemcpy(h_min_vals.data(), d_min_vals, num_proj * sizeof(float), cudaMemcpyDeviceToHost);
+    std::cout << "h_min_vals 0: " << h_min_vals[0] << std::endl;
+    std::cout << "h_min_vals 1: " << h_min_vals[1] << std::endl;
+
+    cudaMemcpy(h_max_vals.data(), d_max_vals, num_proj * sizeof(float), cudaMemcpyDeviceToHost);
+    std::cout << "h_max_vals 0: " << h_max_vals[0] << std::endl;
+    std::cout << "h_max_vals 1: " << h_max_vals[1] << std::endl;
+
+
+
+    auto startThrust =  std::chrono::high_resolution_clock::now();
+    thrust::device_vector<int> d_keys(num_proj * num_rows);
+    thrust::device_vector<float> d_vals(d_col_add_projected, d_col_add_projected + num_proj * num_rows);
+
+    thrust::device_vector<float> d_min_out(num_proj);
+    thrust::device_vector<float> d_max_out(num_proj);
+
+    thrust::transform(
+        thrust::make_counting_iterator(0),
+        thrust::make_counting_iterator(num_proj * num_rows),
+        d_keys.begin(),
+        [=] __device__ (int i) {
+            return i / num_rows;  // integer division
+        }
+    );
+    thrust::reduce_by_key(
+        d_keys.begin(), d_keys.end(),
+        d_vals.begin(),
+        thrust::make_discard_iterator(),   // we don’t need unique keys buffer
+        d_min_out.begin(),
+        thrust::equal_to<int>(),
+        thrust::minimum<float>()
+    );
+    thrust::reduce_by_key(
+        d_keys.begin(), d_keys.end(),
+        d_vals.begin(),
+        thrust::make_discard_iterator(),   // we don’t need unique keys buffer
+        d_max_out.begin(),
+        thrust::equal_to<int>(),
+        thrust::maximum<float>()
+    );
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto endThrust =  std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> durationThrust = endThrust - startThrust;
+    printf("Elapsed time for Thrust min/max: %f ms\n", durationThrust.count());
+
+    thrust::host_vector<float> h_min = d_min_out;
+    thrust::host_vector<float> h_max = d_max_out;
+
+    std::cout << "=== Min per Projection ===\n";
+    for(int i = 0; i < 2; i++)
+        std::cout << "proj " << i << ": " << h_min[i] << "\n";
+
+    std::cout << "=== Max per Projection ===\n";
+    for(int i = 0; i < 2; i++)
+        std::cout << "proj " << i << ": " << h_max[i] << "\n";
+
+
+
+
+
+
+    
+    // cudaError_t err1 = cudaGetLastError();
+    // cudaDeviceSynchronize();
+    // auto endB = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationB = endB - startB;
+    // printf("Elapsed time for finding min/max: %f ms\n", durationB.count());
+    
+
+    // if (err1 != cudaSuccess) {
+    //     printf("Kernel launch failed min/max Equal Width: %s\n", cudaGetErrorString(err1));
+    // }
+
+    ///////////////////////BuildHistogramEqualWidthKernel/////////////////////////////////////////
+ 
+    //auto startHist = std::chrono::high_resolution_clock::now();
+    int threads_per_block_hist = num_bins + 1;
+    //printf("threads_per_block_hist: %d\n", threads_per_block_hist);
+    int num_elements_per_thread = 1;
+    int blocks_per_grid_hist = (num_rows/num_elements_per_thread + threads_per_block_hist - 1) / threads_per_block_hist;
+    //printf("blocks_per_grid_hist: %d\n", blocks_per_grid_hist);
+    dim3 grid_hist(blocks_per_grid_hist, num_proj); //single dimension grid/projection
+    //printf("grid_hist: (%d, %d)\n", grid_hist.x, grid_hist.y);
+    int sharedMemSize = 3 * (num_bins + 1) * sizeof(int); // For Hist 0, Hist 1, and Hist 2
+    BuildHistogramEqualWidthKernel<BLOCK><<<grid_hist, threads_per_block_hist, sharedMemSize>>>(d_col_add_projected, d_selected_examples, d_global_labels_data,
+                                                                             d_hist_class0, d_hist_class1, d_hist_class2,
+                                                                             d_min_vals, d_max_vals, d_bin_widths,
+                                                                             num_rows, num_proj, num_bins);
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+                                                                             // cudaError_t err2 = cudaGetLastError();
+    // cudaDeviceSynchronize();
+    // auto endHist = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationHist = endHist - startHist;
+    // printf("Elapsed time for BuildHistogramEqualWidthKernel: %f ms\n", durationHist.count());
+
+    // if (err2 != cudaSuccess) {
+    //     printf("Kernel launch failed histogram binning Equal Width: %s\n", cudaGetErrorString(err2));
+    // }
+
+    // Cleanup
+    cudaFree(d_block_min);
+    cudaFree(d_block_max);
+    cudaFree(d_max_vals);
+    cudaFree((void *)d_selected_examples);
+    cudaFree((void *)d_col_add_projected);
+}
+
+
+__global__ void FindBestGiniSplitKernel(
+    const int* hist_class0,
+    const int* hist_class1,
+    const float* min_vals,
+    const float* bin_widths,
+    const int num_proj,
+    const int num_bins,
+    float* gini_out_per_bin_per_proj,
+    int* best_bin_out, // per proj
+    float* best_gini_gain_out, // per proj
+    float* best_threshold_out,
+    int* num_pos_examples_out)  // per proj
+{
+    int proj_id = blockIdx.y;   
+    int bin_id  = threadIdx.x + blockIdx.x * blockDim.x;
+
+    // Only evaluate splits between bins, not after the last bin
+    if (proj_id >= num_proj) return;
+    if (bin_id >= num_bins - 1) return;
+
+    int base_idx = proj_id * num_bins;
+
+    // Compute total class counts (redundantly across threads)
+    // Total class is same for all projections
+    // int total_class0 = hist_class0[ (num_bins - 1) ]; // last bin holds total count
+    // int total_class1 = hist_class1[ (num_bins - 1) ]; // last bin holds total count
+    
+    // // Compute left class counts for this split point
+    // int left_class0 = hist_class0[ base_idx + bin_id ]; // hist already cumulative
+    // int left_class1 = hist_class1[ base_idx + bin_id ]; // hist already cumulative
+
+    int total_class0 = 0;
+    int total_class1 = 0;
+    for (int i = 0; i < num_bins; ++i) {
+        total_class0 += hist_class0[i];
+        total_class1 += hist_class1[i];
+    }
+
+    // Compute left class counts for this split point
+    int left_class0 = 0;
+    int left_class1 = 0;
+    for (int i = 0; i <= bin_id; ++i) {
+        left_class0 += hist_class0[base_idx + i];
+        left_class1 += hist_class1[base_idx + i];
+    }
+
+    int right_class0 = total_class0 - left_class0;
+    int right_class1 = total_class1 - left_class1;
+
+    int left_total  = left_class0 + left_class1;
+    int right_total = right_class0 + right_class1;
+
+    float gini_left = 1.0f - powf((float)left_class0 / max(left_total, 1), 2.0f)
+                           - powf((float)left_class1 / max(left_total, 1), 2.0f);
+    float gini_right = 1.0f - powf((float)right_class0 / max(right_total, 1), 2.0f)
+                            - powf((float)right_class1 / max(right_total, 1), 2.0f);
+
+    float total = total_class0 + total_class1;
+    float p0 = (float)total_class0 / max(total, 1.0f);
+    float p1 = (float)total_class1 / max(total, 1.0f);
+    float gini_before = 1.0f - p0 * p0 - p1 * p1;
+
+    float weighted_gini = (left_total * gini_left + right_total * gini_right) / max(total, 1.0f);
+    float gini_gain = gini_before - weighted_gini;
+
+    // Store per-thread result in global memory
+    // just index it right so it can store the result for each bin per projection
+    gini_out_per_bin_per_proj[base_idx + bin_id] = gini_gain;
+
+    __syncthreads();
+
+    // Thread 0 finds best split for this projection
+    // TO DO : Optimize this reduction, potentially use parallel reduction
+    if (bin_id == 0) {
+        float best_gain = -1.0f;
+        int best_bin = -1;
+        for (int i = 0; i < num_bins - 1; ++i) {
+            float gain = gini_out_per_bin_per_proj[base_idx + i];
+            if (gain > best_gain + 1e-9f) {          // 1e-9f = ε  (choose a tolerance)
+                best_gain = gain;
+                best_bin  = i;
+            } else if (fabs(gain - best_gain) <= 1e-9f) {
+                // gains are equal within ε : choose a fixed rule,
+                // e.g. take the RIGHTMOST split (or the LEFTMOST)
+                best_bin = max(best_bin, i);         // rightmost
+                // best_bin = min(best_bin, i);      // leftmost
+            }
+        }
+        best_bin_out[proj_id] = best_bin;
+        best_gini_gain_out[proj_id] = best_gain;
+        best_threshold_out[proj_id] = (best_bin + 0.5) * bin_widths[proj_id] + min_vals[proj_id]; // If needed, change here to match ydf convention
+    }
+    __syncthreads();
+
+    if (bin_id == best_bin_out[proj_id]) {
+        num_pos_examples_out[proj_id] = total_class0 + total_class1 - left_total;
+    }
+}
+
+__global__ void FindBestEntropySplitKernel(
+    const int* hist_class0,
+    const int* hist_class1,
+    const float* min_vals,
+    const float* bin_widths,
+    const int num_proj,
+    const int num_bins,
+    float* entropy_out_per_bin_per_proj,
+    int* best_bin_out, // per proj
+    float* best_entropy_gain_out, // per proj
+    float* best_threshold_out,
+    int* num_pos_examples_out)  // per proj
+{
+    int proj_id = blockIdx.y;   
+    int bin_id  = threadIdx.x + blockIdx.x * blockDim.x;
+
+    // Only evaluate splits between bins, not after the last bin
+    if (proj_id >= num_proj) return;
+    if (bin_id >= num_bins) return;
+
+    int base_idx = proj_id * num_bins;
+
+    // // Compute total class counts (redundantly across threads)
+    // // Total class is same for all projections
+    // int total_class0 = hist_class0[ (num_bins - 1) ]; // last bin holds total count
+    // int total_class1 = hist_class1[ (num_bins - 1) ]; // last bin holds
+
+    // // Compute left class counts for this split point
+    // int left_class0 = hist_class0[base_idx + bin_id];
+    // int left_class1 = hist_class1[base_idx + bin_id];
+
+    int total_class0 = 0;
+    int total_class1 = 0;
+    for (int i = 0; i < num_bins; ++i) {
+        total_class0 += hist_class0[i];
+        total_class1 += hist_class1[i];
+    }
+
+    // Compute left class counts for this split point
+    int left_class0 = 0;
+    int left_class1 = 0;
+    for (int i = 0; i <= bin_id; ++i) {
+        left_class0 += hist_class0[base_idx + i];
+        left_class1 += hist_class1[base_idx + i];
+    }
+
+    int right_class0 = total_class0 - left_class0;
+    int right_class1 = total_class1 - left_class1;
+
+    int left_total  = left_class0 + left_class1;
+    int right_total = right_class0 + right_class1;
+    float total = total_class0 + total_class1;
+
+    // Entropy helper
+    auto entropy = [](float c0, float c1) {
+        float total = c0 + c1;
+        if (total == 0.0f) return 0.0f;
+        float p0 = c0 / total;
+        float p1 = c1 / total;
+        float e0 = (p0 > 0.0f) ? -p0 * logf(p0) : 0.0f;
+        float e1 = (p1 > 0.0f) ? -p1 * logf(p1) : 0.0f;
+        return e0 + e1;
+    };
+
+    float entropy_left = entropy((float)left_class0, (float)left_class1);
+    float entropy_right = entropy((float)right_class0, (float)right_class1);
+    float entropy_before = entropy((float)total_class0, (float)total_class1);
+
+    float weighted_entropy = (left_total * entropy_left + right_total * entropy_right) / max(total, 1.0f);
+    float entropy_gain = entropy_before - weighted_entropy;
+
+
+    // Store per-thread result in global memory
+    // just index it right so it can store the result for each bin per projection
+    entropy_out_per_bin_per_proj[base_idx + bin_id] = entropy_gain;
+
+    __syncthreads();
+
+    // Thread 0 finds best split for this projection
+    // TO DO : Optimize this reduction, potentially use parallel reduction, takes little time though
+    if (bin_id == 0) {
+        float best_gain = -1.0f;
+        int best_bin = -1;
+        for (int i = 0; i < num_bins - 1; ++i) {
+            float gain = entropy_out_per_bin_per_proj[base_idx + i];
+            if (gain > best_gain + 1e-9f) {          // 1e-9f = ε  (choose a tolerance)
+                best_gain = gain;
+                best_bin  = i;
+            } else if (fabs(gain - best_gain) <= 1e-9f) {
+                // gains are equal within ε : choose a fixed rule,
+                // e.g. take the RIGHTMOST split (or the LEFTMOST)
+                best_bin = max(best_bin, i);         // rightmost
+                // best_bin = min(best_bin, i);      // leftmost
+            }
+        }
+       
+        best_bin_out[proj_id] = best_bin;
+        best_entropy_gain_out[proj_id] = best_gain;
+        best_threshold_out[proj_id] = (best_bin + 0.5) * bin_widths[proj_id] + min_vals[proj_id]; // If needed, change here to match ydf convention
+    }
+    __syncthreads();
+
+    if (bin_id == best_bin_out[proj_id]) {
+        num_pos_examples_out[proj_id] = total_class0 + total_class1 - left_total;
+    }
+}
+
+void EqualWidthSplit (const int* d_hist_class0,
+                      const int* d_hist_class1,
+                      const int* d_hist_class2,
+                      const float* d_min_vals,
+                      const float* d_bin_widths,
+                      const int num_proj,
+                      const int num_bins, //total_bins
+                      const int num_rows,
+                      int* best_proj,
+                      int* best_bin_out,
+                      float* best_gain_out,
+                      float* best_threshold_out,
+                      int* num_pos_examples_out,
+                      double* elapsed_ms,
+                      const bool verbose,
+                      const int comp_method //0: entropy, 1: gini
+                    )
+{
+    //auto startMalloc = std::chrono::high_resolution_clock::now();
+    int* d_best_bin_out;
+    float* d_best_gain_out;
+    float* d_best_threshold_out;
+    float* d_out_per_bin_per_proj;
+    int* d_num_pos_examples_out;
+    CUDA_CHECK(cudaMalloc(&d_best_bin_out, num_proj * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_best_gain_out, num_proj * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_best_threshold_out, num_proj * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_per_bin_per_proj, num_proj * (num_bins) * sizeof(float))); // Store Entropy gain for each bin (except last)
+    CUDA_CHECK(cudaMalloc(&d_num_pos_examples_out, num_proj * sizeof(int)));
+    // auto endMalloc = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationMalloc = endMalloc - startMalloc;
+    // printf("Elapsed time for device memory allocation Equal Width: %f ms\n", durationMalloc.count());
+
+    void* d_temp_storage = nullptr;
+    size_t temp_storage_bytes = 0;
+
+    int threads_per_block_split = 256;
+    int blocks_per_grid_split = (num_bins + threads_per_block_split - 1) / threads_per_block_split; // +1 to ensure we have enough blocks to cover all bins
+    dim3 grid_split(blocks_per_grid_split, num_proj);
+    dim3 block_split(threads_per_block_split);
+
+
+    // auto start = std::chrono::high_resolution_clock::now();
+    // cudaError_t err3;
+    if (comp_method == 0) {       
+        FindBestEntropySplitKernel<<<grid_split, block_split>>>(
+            d_hist_class0, d_hist_class1, d_min_vals, d_bin_widths, num_proj, num_bins,
+            d_out_per_bin_per_proj,
+            d_best_bin_out, d_best_gain_out,
+            d_best_threshold_out, d_num_pos_examples_out);
+        // err3 = cudaGetLastError();
+        // cudaDeviceSynchronize();
+    }
+    else {
+        FindBestGiniSplitKernel<<<grid_split, block_split>>>(
+            d_hist_class0, d_hist_class1, d_min_vals, d_bin_widths, num_proj, num_bins,
+            d_out_per_bin_per_proj,
+            d_best_bin_out, d_best_gain_out,
+            d_best_threshold_out, d_num_pos_examples_out);
+        // err3 = cudaGetLastError();
+        // cudaDeviceSynchronize();
+    }
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto end = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> duration = end - start;
+    // elapsed_ms += duration.count();
+    // printf("Elapsed time for Equal Width Split Kernel: %f ms\n", duration.count());
+
+    // if (err3 != cudaSuccess) {
+    //     printf("Kernel launch failed Equal Width Split: %s\n", cudaGetErrorString(err3));
+    // }
+  
+
+    //auto startCUB = std::chrono::high_resolution_clock::now();
+    cub::KeyValuePair<int, float>* d_out;
+
+    // Allocate output
+    CUDA_CHECK(cudaMalloc(&d_out, sizeof(cub::KeyValuePair<int, float>)));
+    // Step 1: Get temp storage size
+    cub::DeviceReduce::ArgMax(
+        d_temp_storage, temp_storage_bytes,
+        d_best_gain_out, d_out, num_proj
+    );
+    // Step 2: Allocate temp storage
+    CUDA_CHECK(cudaMalloc(&d_temp_storage, temp_storage_bytes));
+    // Step 3: Run ArgMax
+    cub::DeviceReduce::ArgMax(
+        d_temp_storage, temp_storage_bytes,
+        d_best_gain_out, d_out, num_proj
+    );
+    // Step 4: Copy result to host
+    cub::KeyValuePair<int, float> h_out;
+    CUDA_CHECK(cudaMemcpy(&h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost));
+    *best_proj = h_out.key;
+    *best_gain_out = h_out.value;
+    CUDA_CHECK(cudaMemcpy(best_bin_out, d_best_bin_out + *best_proj, sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(best_threshold_out, d_best_threshold_out + *best_proj, sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(num_pos_examples_out, d_num_pos_examples_out + *best_proj, sizeof(int), cudaMemcpyDeviceToHost));
+    // std::cout << "Best gain at projection " << *best_proj << ": " << *best_gain_out << std::endl;
+    // std::cout << "Best bin at projection " << *best_proj << ": " << *best_bin_out << std::endl;
+    // std::cout << "Best threshold at projection " << *best_proj << ": " << *best_threshold_out << std::endl;
+    // std::cout << "Num positive examples at projection " << *best_proj << ": " << *num_pos_examples_out << std::endl;
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_temp_storage));
+    // auto endCUB = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationCUB = endCUB - startCUB;
+    // printf("Elapsed time for CUB Equal Width Results for Best Projection: %f ms\n", durationCUB.count());
+
+    //auto startFinalcudaFree = std::chrono::high_resolution_clock::now();
+    CUDA_CHECK(cudaFree((void *)d_hist_class0));
+    CUDA_CHECK(cudaFree((void *)d_hist_class1));
+    CUDA_CHECK(cudaFree((void *)d_hist_class2));
+    CUDA_CHECK(cudaFree((void *)d_min_vals));
+    CUDA_CHECK(cudaFree((void *)d_bin_widths));
+    CUDA_CHECK(cudaFree(d_best_bin_out));
+    CUDA_CHECK(cudaFree(d_best_gain_out));
+    CUDA_CHECK(cudaFree(d_best_threshold_out));
+    CUDA_CHECK(cudaFree(d_out_per_bin_per_proj));
+    CUDA_CHECK(cudaFree(d_num_pos_examples_out));
+    // auto endFinalcudaFree = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> durationFinalcudaFree = endFinalcudaFree - startFinalcudaFree;
+    // printf("Elapsed time for Final 10 cudaFree Equal Width: %f ms\n", durationFinalcudaFree.count());
+
+}
+
+void ThrustSortIndicesOnly(float* d_proj_values, unsigned int* d_row_ids, unsigned int* d_selected_examples, 
+                            int num_rows, int num_proj) 
+    {
+    //Copy the list of selected example indices into a thrust::device_vector
+    thrust::device_vector<unsigned int> d_selected_base(d_selected_examples, d_selected_examples + num_rows);
+    //Obtain a raw device pointer to that internal storage
+    const unsigned int* d_base_ptr =
+        thrust::raw_pointer_cast(d_selected_base.data());
+    auto d_row_ids_iter = thrust::device_pointer_cast(d_row_ids);
+
+    thrust::transform(
+        thrust::make_counting_iterator<int>(0), // first  input iterator
+        thrust::make_counting_iterator<int>(num_rows * num_proj), // last  iterator
+        d_row_ids_iter, // output iterator
+        [=] __device__ (int i) { // device lambda
+            return d_base_ptr[i % num_rows];  // replicate indices
+    });
+
+    //auto start = std::chrono::high_resolution_clock::now();
+    for (int k = 0; k < num_proj; ++k)
+    {
+        const int offset = k * num_rows;
+        // keys  : projection values
+        thrust::device_ptr<float>        keys_begin (d_proj_values + offset);
+        // values: the row indices we want to permute with the keys
+        thrust::device_ptr<unsigned int> vals_begin (d_row_ids_iter + offset);
+
+        // stable_sort the keys; move the indices with them
+        thrust::stable_sort_by_key(keys_begin,
+                                   keys_begin + num_rows,
+                                   vals_begin);
+    }
+    cudaFree((void *)d_selected_examples);
+}
+
+__device__ __forceinline__
+float atomicMaxFloat(float* addr, float v)
+{
+#if __CUDA_ARCH__ >= 700
+    return atomicMax(addr, v);
+#else
+    int* ai = reinterpret_cast<int*>(addr);
+    int  old = *ai, assumed;
+    int  nv  = __float_as_int(v);
+    do {
+        assumed = old;
+        if (__int_as_float(old) >= v) break;
+        old = atomicCAS(ai, assumed, nv);
+    } while (assumed != old);
+    return __int_as_float(old);
+#endif
+}
+
+__device__ float entropy(const int pos, const int neg) {
+    int total = pos + neg;
+    if (total == 0) return 0.0f;
+    float p_pos = float(pos) / total;
+    float p_neg = float(neg) / total;
+    float e = 0.0f;
+    if (p_pos > 0) e -= p_pos * logf(p_pos); // changed from log2f to logf
+    if (p_neg > 0) e -= p_neg * logf(p_neg); // changed from log2f to logf
+    return e;
+}
+
+__device__ float gini(const int pos, const int neg) {
+    int total = pos + neg;
+    if (total == 0) return 0.0f;
+    float p = float(pos) / total;
+    float n = float(neg) / total;
+    return 1.0f - p * p - n * n;
+}
+
+
+template<int STRIDE, int blockSize>
+__global__ void GiniGainKernel(
+    const int* __restrict__ d_prefix_pos,      // [num_proj * proj_size / STRIDE]
+    const int* __restrict__ d_prefix_neg,      // [num_proj * proj_size / STRIDE]
+    const float* __restrict__ d_values,
+    int* d_block_best_split,                   // [num_proj * num_blocks]
+    float* d_block_best_gain,                  // [num_proj * num_blocks]
+    const int num_rows, const int logical_rows)
+{
+    extern __shared__ float s_gain[];           // float  [blockDim.x]
+    int* s_split = reinterpret_cast<int*>(&s_gain[blockDim.x]);
+
+    int tid = threadIdx.x;
+    int block_id = blockIdx.x;
+    int proj_id = blockIdx.y;
+    int base = proj_id * num_rows;
+
+    int total_pos = d_prefix_pos[base + num_rows - 1];
+    int total_neg = d_prefix_neg[base + num_rows - 1];
+    
+    int logical_start = block_id * blockSize;
+    int logical_end   = min(logical_start + blockSize, logical_rows); // last block check with min
+
+    const int logical_row = logical_start + tid;  // global logical row this thread would handle
+    float gain = -INFINITY;
+    int split = -1;
+    
+    if (logical_row < logical_end && logical_row < logical_rows) {
+        // compute candidate split index using STRIDE mapping
+        int idx = (logical_row + 1) * STRIDE - 1;
+        //idx = min(idx, num_rows - 2); // ensure idx+1 valid
+        if (idx > num_rows - 2) idx = num_rows - 2;
+        if (idx < 0) idx = 0;
+
+        // only consider split if value actually changes between idx and idx+1
+        if (d_values[base + idx] != d_values[base + idx + 1]) {
+            int left_pos = d_prefix_pos[base + idx];
+            int left_neg = d_prefix_neg[base + idx];
+            int right_pos = total_pos - left_pos;
+            int right_neg = total_neg - left_neg;
+            float left_g = gini(left_pos, left_neg);
+            float right_g = gini(right_pos, right_neg);
+            float parent_g = gini(total_pos, total_neg);
+
+            float left_weight = float(left_pos + left_neg) / float(num_rows);
+            float right_weight = float(right_pos + right_neg) / float(num_rows);
+
+            gain = parent_g - (left_weight * left_g + right_weight * right_g);
+            split = idx + 1;
+        }
+    }
+
+    s_gain[tid] = gain;
+    s_split[tid] = split;
+    __syncthreads();
+
+    if (tid == 0) {
+        float bestGain  = -INFINITY;
+        int   bestSplit = -1;
+        for (int i = 0; i < logical_end - logical_start; ++i){
+            if (s_gain[i] > bestGain) {
+                bestGain  = s_gain[i];
+                bestSplit = s_split[i];
+            }
+        }
+        int out_idx = proj_id * gridDim.x + block_id;
+        d_block_best_gain [out_idx] = bestGain;
+        d_block_best_split[out_idx] = bestSplit;
+    }
+}
+
+template<int STRIDE, int blockSize>
+__global__ void EntropyGainKernel(
+    const int* __restrict__ d_prefix_pos,      // [num_proj * proj_size / STRIDE]
+    const int* __restrict__ d_prefix_neg,      // [num_proj * proj_size / STRIDE]
+    const float* __restrict__ d_values,
+    int* d_block_best_split,                   // [num_proj * num_blocks]
+    float* d_block_best_gain,                  // [num_proj * num_blocks]
+    const int num_rows, const int logical_rows)
+{
+    extern __shared__ float s_gain[];           // float  [blockDim.x]
+    int* s_split = reinterpret_cast<int*>(&s_gain[blockDim.x]);
+
+    int tid = threadIdx.x;
+    int block_id = blockIdx.x;
+    int proj_id = blockIdx.y;
+    int base = proj_id * num_rows;
+
+    int total_pos = d_prefix_pos[base + num_rows - 1]; //Last arrary value per projection == total pos
+    int total_neg = d_prefix_neg[base + num_rows - 1];
+
+    const int logical_start = block_id * blockSize;
+    const int logical_end   = min(logical_start + blockSize, logical_rows); // exclusive
+
+    const int logical_row = logical_start + tid;  // global logical row this thread would handle
+    float gain = -INFINITY;
+    int split = -1;
+
+    if (logical_row < logical_end && logical_row < logical_rows) {
+        // compute candidate split index using STRIDE mapping
+        int idx = (logical_row + 1) * STRIDE - 1;
+        //idx = min(idx, num_rows - 2); // ensure idx+1 valid
+        if (idx > num_rows - 2) idx = num_rows - 2;
+        if (idx < 0) idx = 0;
+
+        // only consider split if value actually changes between idx and idx+1
+        if (d_values[base + idx] != d_values[base + idx + 1]) {
+            int left_pos  = d_prefix_pos[base + idx];
+            int left_neg  = d_prefix_neg[base + idx];
+            int right_pos = total_pos - left_pos;
+            int right_neg = total_neg - left_neg;
+
+            float parent = entropy(total_pos, total_neg);
+            float left_e = entropy(left_pos, left_neg);
+            float right_e = entropy(right_pos, right_neg);
+
+            // weight by counts; use num_rows (per-proj) to normalize — keep as float
+            gain = parent - ((left_pos + left_neg) * left_e + (right_pos + right_neg) * right_e) / float(num_rows);
+            split = idx + 1;
+        }
+    }
+
+
+    s_gain[tid] = gain;
+    s_split[tid] = split;
+    __syncthreads();
+
+    if (tid == 0) {
+        float bestGain  = -INFINITY;
+        int   bestSplit = -1;
+        for (int i = 0; i < logical_end - logical_start; ++i){
+            if (s_gain[i] > bestGain) {
+                bestGain  = s_gain[i];
+                bestSplit = s_split[i];
+            }
+        }
+        int out_idx = proj_id * gridDim.x + block_id;
+        d_block_best_gain [out_idx] = bestGain;
+        d_block_best_split[out_idx] = bestSplit;
+    }
+}
+
+__global__ void FinalBestSplitReduction(
+    const float* __restrict__ d_block_best_gain,   // [num_proj * num_blocks]
+    const int* __restrict__ d_block_best_split,    // [num_proj * num_blocks]
+    int* d_best_split,                             // [num_proj]
+    float* d_best_gain,
+    float* d_best_threshold,                       // [num_proj]
+    const int num_blocks,
+    const unsigned int* __restrict__ d_sorted_indices,  // [num_proj * proj_size]
+    const float* __restrict__ d_col_add_projected,
+    const int num_rows  
+)
+{
+    int proj_id = blockIdx.y;
+    int block_idx = blockIdx.x; 
+
+    if (threadIdx.x == 0) {
+        int idx = proj_id * num_blocks + block_idx;   // element produced by this block
+        float gain  = d_block_best_gain [idx];
+        int   split = d_block_best_split[idx];
+
+        float threshold;
+ 
+        if (split >= 1 && split <= num_rows - 1) {
+            // safe: split-1 and split are in [0..num_rows-1]
+            threshold = 0.5f * (d_col_add_projected[proj_id * num_rows + split - 1] +
+                                d_col_add_projected[proj_id * num_rows + split]);
+        }
+
+        float old = atomicMaxFloat(&d_best_gain[proj_id], gain);
+        if (gain > old && gain > 0.f) {              // we set the new max
+            atomicExch(&d_best_split[proj_id], split);
+            atomicExch(&d_best_threshold[proj_id], threshold);
+        } else if (gain == 0.f && old == 0.f) {
+            atomicExch(&d_best_threshold[proj_id], 0.0f);       // tie-breaking: choose lower threshold
+        }
+    }
+}
+
+__global__ void buildPosFlag(const unsigned int* sorted_idx,
+                             const unsigned int* labels,
+                             int*                flag,
+                             int                 N)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < N)
+        flag[tid] = (labels[ sorted_idx[tid] ] == 1) ? 1 : 0;
+}
+
+/* 0 ↔ 1  (turn positives into negatives or vice-versa) */
+__global__ void invertFlag(int* flag, int N)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < N) flag[tid] = 1 - flag[tid];
+}
+
+struct index_to_proj
+{
+    int rows_per_proj;
+    __host__ __device__
+    int operator()(int idx) const { return idx / rows_per_proj; } //Linear index into "projection buckets"
+};
+
+void ExactSplit(
+    unsigned int* d_sorted_indices,  // [num_proj * num_rows]
+    const unsigned int* d_labels,          // [num_proj * num_rows]
+    float* best_gain_out, // [num_proj], initial best gain values
+    int* best_split_out, // [num_proj], initial best split values
+    float* best_threshold_out,
+    int* best_proj,
+    const int num_rows,
+    const int num_proj,
+    float* d_col_add_projected,  // [num_proj * num_rows]
+    double* elapsed_ms,
+    const bool verbose,
+    const int comp_method
+    )
+{
+    CUDA_CHECK(cudaGetLastError()); 
+    constexpr int STRIDE = 1; // You can adjust STRIDE for # of elements for split computation
+    const int blockSize = 256;
+
+    const int logical_rows = (num_rows + STRIDE - 1) / STRIDE;
+
+    int total_rows = num_proj * num_rows;
+    int* d_prefix_pos;
+    int* d_prefix_neg;
+    CUDA_CHECK(cudaMalloc(&d_prefix_pos, (total_rows * sizeof(int) )));
+    CUDA_CHECK(cudaMalloc(&d_prefix_neg, (total_rows * sizeof(int) )));
+    CUDA_CHECK(cudaMemset(d_prefix_pos, 0, total_rows * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_prefix_neg, 0, total_rows * sizeof(int)));
+
+    int dimX = (logical_rows + blockSize - 1) / blockSize;
+    size_t shared_mem = sizeof(float) * blockSize + sizeof(int) * blockSize;
+    int total_blocks = num_proj * dimX;
+    int* d_block_best_split;
+    float* d_block_best_gain;
+    CUDA_CHECK(cudaMalloc(&d_block_best_split, total_blocks * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_block_best_gain, total_blocks * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_block_best_split, -1, total_blocks * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_block_best_gain, -1, total_blocks * sizeof(float)));
+  
+    
+    auto startPrefixThrust = std::chrono::high_resolution_clock::now();
+    int* d_flag;
+    cudaStream_t stream = 0;
+    CUDA_CHECK(cudaMalloc(&d_flag, total_rows * sizeof(int)));
+    dim3 gridCUB((total_rows + blockSize - 1) / blockSize);//1D grid
+    buildPosFlag<<<gridCUB, blockSize, 0, stream>>>(d_sorted_indices,
+                                             d_labels,
+                                             d_flag,
+                                             total_rows);
+    // cudaDeviceSynchronize();
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    /* Make Thrust iterators */
+    auto counting_begin = thrust::make_counting_iterator<int>(0);
+    auto keys_begin =
+            thrust::make_transform_iterator(counting_begin,
+                                            index_to_proj{num_rows});
+    auto d_flag_ptr   = thrust::device_pointer_cast(d_flag);        // input
+    auto d_prefix_pos_ptr = thrust::device_pointer_cast(d_prefix_pos);  // output
+    auto d_prefix_neg_ptr = thrust::device_pointer_cast(d_prefix_neg);  // output
+
+    thrust::inclusive_scan_by_key( //inclu
+        thrust::cuda::par.on(stream),
+        keys_begin,                      /* keys   begin   */
+        keys_begin + total_rows,         /* keys   end     */
+        d_flag_ptr,                      /* values begin   */
+        d_prefix_pos_ptr,                /* output         */
+        thrust::equal_to<int>(),         /* identical keys */
+        thrust::plus<int>()              /* inclusive sum  */
+    );            
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+
+    invertFlag<<<gridCUB, blockSize, 0, stream>>>(d_flag, total_rows);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    thrust::inclusive_scan_by_key(
+        thrust::cuda::par.on(stream),
+        keys_begin,                      /* keys   begin   */
+        keys_begin + total_rows,         /* keys   end     */
+        d_flag_ptr,                      /* values begin   */
+        d_prefix_neg_ptr,                    /* output         */
+        thrust::equal_to<int>(),         /* identical keys */
+        thrust::plus<int>()
+    ); 
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaFree(d_flag));
+    // auto endPrefixThrust = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> elapsedPrefixThrust = endPrefixThrust - startPrefixThrust;
+    // printf("ComputePrefixSums Exact (Thrust) elapsed time: %f ms\n", elapsedPrefixThrust.count());
+
+    // int last_pos = 0;
+    // int last_neg = 0;
+    // CUDA_CHECK(cudaMemcpy(&last_pos,
+    //         d_prefix_pos + (num_rows*3 - 1),     // source on device
+    //         sizeof(int),
+    //         cudaMemcpyDeviceToHost));
+
+    // CUDA_CHECK(cudaMemcpy(&last_neg,
+    //         d_prefix_neg + (num_rows*3 - 1),
+    //         sizeof(int),
+    //         cudaMemcpyDeviceToHost));
+
+    // std::cout << "Prefix sums computed for Exact Split." << std::endl;
+    // std::cout << "Prefix sums total pos for proj 0: " << last_pos << std::endl;
+    // std::cout << "Prefix sums total neg for proj 0: " << last_neg << std::endl;
+    
+
+    // auto startC = std::chrono::high_resolution_clock::now();
+    dim3 gridDim(dimX, num_proj); //int dimX = (logical_rows + blockSize - 1) / blockSize;
+    cudaError_t err;
+    if (comp_method == 0) {
+        EntropyGainKernel<STRIDE, blockSize><<<gridDim, blockSize, shared_mem>>>(
+        d_prefix_pos, d_prefix_neg, d_col_add_projected,
+        d_block_best_split, d_block_best_gain, num_rows, logical_rows);
+        // err = cudaGetLastError();
+        // cudaDeviceSynchronize();
+    } else {    
+        GiniGainKernel<STRIDE, blockSize><<<gridDim, blockSize, shared_mem>>>(
+        d_prefix_pos, d_prefix_neg, d_col_add_projected,
+        d_block_best_split, d_block_best_gain, num_rows, logical_rows);
+        // err = cudaGetLastError();
+        // cudaDeviceSynchronize();
+    }
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // auto endC = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> elapsedC = endC - startC;
+    //printf("GPU Exact Split Kernel elapsed time: %f ms\n", elapsedC.count());
+    
+    // if (err != cudaSuccess)
+    //     printf("Kernel launch error: %s\n", cudaGetErrorString(err));
+    
+    // err = cudaGetLastError();
+    // if (err != cudaSuccess)
+    //     printf("Post-sync CUDA error: %s\n", cudaGetErrorString(err));
+
+ //Allocate device memory
+
+    float* d_best_gain_out;
+    int* d_best_split_out;
+    float* d_best_threshold_out;
+    CUDA_CHECK(cudaMalloc(&d_best_gain_out, num_proj * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_best_split_out, num_proj * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_best_threshold_out, num_proj * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_best_gain_out, -FLT_MAX, num_proj * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_best_split_out, -1, num_proj * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_best_threshold_out, -INFINITY, num_proj * sizeof(float)));
+
+    // auto startD = std::chrono::high_resolution_clock::now();
+    FinalBestSplitReduction<<<gridDim, blockSize>>>(
+    d_block_best_gain, d_block_best_split,
+    d_best_split_out, d_best_gain_out, d_best_threshold_out, dimX, d_sorted_indices, d_col_add_projected, num_rows);
+    CUDA_CHECK(cudaPeekAtLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    
+    // auto endD = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> elapsedD = endD - startD;
+    //printf("FinalBestSplitReduction Exact elapsed time: %f ms\n", elapsedD.count());
+    //printf("Total Exact elapsed time for exact split: %f ms\n", (elapsedA + elapsedB + elapsedC + elapsedD).count());
+    
+    void* d_temp_storage = nullptr;
+    size_t temp_storage_bytes = 0;
+    //auto startCUB = std::chrono::high_resolution_clock::now();
+    cub::KeyValuePair<int, float>* d_out;
+
+    // Allocate output
+    CUDA_CHECK(cudaMalloc(&d_out, sizeof(cub::KeyValuePair<int, float>)));
+    // Step 1: Get temp storage size
+    cub::DeviceReduce::ArgMax(
+        d_temp_storage, temp_storage_bytes,
+        d_best_gain_out, d_out, num_proj
+    );
+    // Step 2: Allocate temp storage
+    CUDA_CHECK(cudaMalloc(&d_temp_storage, temp_storage_bytes));
+    // Step 3: Run ArgMax
+    cub::DeviceReduce::ArgMax(
+        d_temp_storage, temp_storage_bytes,
+        d_best_gain_out, d_out, num_proj
+    );
+    cub::KeyValuePair<int, float> h_out;
+    CUDA_CHECK(cudaMemcpy(&h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost));
+    *best_proj = h_out.key;
+    *best_gain_out = h_out.value;
+    CUDA_CHECK(cudaMemcpy(best_split_out, d_best_split_out + *best_proj, sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(best_threshold_out, d_best_threshold_out + *best_proj, sizeof(float), cudaMemcpyDeviceToHost));
+  
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_temp_storage));
+
+
+    // Cleanup
+    CUDA_CHECK(cudaFree(d_best_split_out));
+    CUDA_CHECK(cudaFree(d_best_gain_out));
+    CUDA_CHECK(cudaFree(d_best_threshold_out));
+    CUDA_CHECK(cudaFree(d_prefix_pos));
+    CUDA_CHECK(cudaFree(d_prefix_neg));
+    CUDA_CHECK(cudaFree(d_block_best_split));
+    CUDA_CHECK(cudaFree(d_block_best_gain));
+    CUDA_CHECK(cudaFree(d_col_add_projected));
+    CUDA_CHECK(cudaFree(d_sorted_indices));
+
+}

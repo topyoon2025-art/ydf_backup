@@ -25,12 +25,14 @@
 #include "absl/random/distributions.h"   // Gaussian()
 
 
+
 /* #region ABSL Flags */
 // Input mode flag: "csv", "synthetic", or "tfrecord"
 ABSL_FLAG(std::string, input_mode, "",
           "Data input mode: csv, Uniform synthetic, Trunk Synthetic, or tfrecord.");
 // CSV mode flags
-ABSL_FLAG(std::string, train_csv, "/home/ariel/prog/yggdrasil-oblique-forests/benchmarks/data/processed_wise1_data.csv",
+//ABSL_FLAG(std::string, train_csv, "/home/nvidia/projects/yggdrasil-oblique-forests/benchmarks/data/500x1.csv",
+ABSL_FLAG(std::string, train_csv, "/home/nvidia/projects/yggdrasil-oblique-forests/benchmarks/data/processed_wise1_data.csv",
           "Path to training CSV file (for csv mode). Must include --label_col.");
 // TFRecord mode flags
 ABSL_FLAG(std::string, ds_path, "",
@@ -41,8 +43,8 @@ ABSL_FLAG(std::string, label_col, "Cancer Status",
 ABSL_FLAG(std::string, model_out_dir, "",
           "Path to output trained model directory (optional)."
           " If empty, model is not saved.");
-ABSL_FLAG(int, num_threads, 1, "Number of threads to use.");
-ABSL_FLAG(int, num_trees, 1000, "Number of trees in the random forest.");
+ABSL_FLAG(int, num_threads, 5, "Number of threads to use.");
+ABSL_FLAG(int, num_trees, 5, "Number of trees in the random forest.");
 ABSL_FLAG(int, tree_depth, -1,
           "Maximum depth of trees (-1 for unlimited).");
 
@@ -50,11 +52,11 @@ ABSL_FLAG(std::string, feature_split_type, "Oblique",
           "Type of feature splits in decision trees: 'Axis Aligned' or 'Oblique'.");
 
 // Oblique split parameters (only used when feature_split_type = "Oblique")
-ABSL_FLAG(int, max_num_projections, 1000,
+ABSL_FLAG(int, max_num_projections, 2,
           "Maximum number of projections for oblique splits.");
 ABSL_FLAG(float, projection_density_factor, 1.5f,
           "Projection density factor.");
-ABSL_FLAG(float, num_projections_exponent, .5,
+ABSL_FLAG(float, num_projections_exponent, 0.5f,
           "Exponent to determine number of projections.");
 
 // Hao uses GlobalBestFirst
@@ -73,10 +75,16 @@ ABSL_FLAG(uint32_t, seed, 1234,
           "PRNG seed (for deterministic synthetic mode and model training).");
 
 // Histogram-based splits - Updated to match Yggdrasil implementation
-ABSL_FLAG(std::string, numerical_split_type, "Exact",
+ABSL_FLAG(std::string, numerical_split_type, "Equal Width",
           "Type of histogram splitting: 'Exact (no histogramming)', 'Random', or 'Equal Width'.");
-ABSL_FLAG(int, histogram_num_bins, 256,
+ABSL_FLAG(int, histogram_num_bins, 255,
           "Number of bins for histogram splitting.");
+
+ABSL_FLAG(int, computation_method, 0,
+          "Computation method, 0 for Entropy and 1 for Gini.");
+
+ABSL_FLAG(int, GPU_usage, 1,
+          "Whether to use GPU for computation (0 for CPU, 1 for GPU).");
 
 using namespace yggdrasil_decision_forests;
 
@@ -404,7 +412,8 @@ int main(int argc, char** argv) {
   CHECK_OK(model::GetLearner(train_config, &learner, deploy_config));
 
   // 3) Train with timing
-  auto start = std::chrono::high_resolution_clock::now();
+  // auto start = std::chrono::high_resolution_clock::now();
+  auto start = std::chrono::steady_clock::now();
   absl::StatusOr<std::unique_ptr<model::AbstractModel>> model_or;
 
   if (mode == "csv") {
@@ -419,10 +428,23 @@ int main(int argc, char** argv) {
   }
   auto model_ptr = std::move(model_or.value());
 
-  auto end = std::chrono::high_resolution_clock::now();
-  std::chrono::duration<double> dur = end - start;
-  std::cout << "Training wall-time: " << dur.count() << "s\n";
+  unsigned int* host_label_data_ptr = yggdrasil_decision_forests::dataset::d_global_labels_data;
+  float* host_flat_data_ptr = yggdrasil_decision_forests::dataset::d_global_flat_data;
+  cudaFree(host_label_data_ptr);
+  cudaFree(host_flat_data_ptr);
 
+
+  // auto end = std::chrono::high_resolution_clock::now();
+  // std::chrono::duration<double> dur = end - start;
+  // std::cout << "Training wall-time: " << dur.count() << "s\n";
+
+  auto end   = std::chrono::steady_clock::now();
+  std::chrono::duration<double> dur = end - start;
+  std::cout << "Training time: " << dur.count() << " s\n";
+
+
+  
+  
   // 4) Save model if requested
   const std::string out_dir = absl::GetFlag(FLAGS_model_out_dir);
   if (!out_dir.empty()) {

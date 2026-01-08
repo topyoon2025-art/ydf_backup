@@ -1,0 +1,11 @@
+void BuildExactWidthHistogram (const float* __restrict__ h_attributes, //attributes
+                                const unsigned int*__restrict__ h_row_indices, //selected examples
+                                const int* __restrict__ h_labels,
+                                float min_val, 
+                                float max_val, 
+                                int num_rows,
+                                int num_bins,
+                                int* h_hist0,
+                                int*  h_hist1,
+                                int* h_hist2
+                              );

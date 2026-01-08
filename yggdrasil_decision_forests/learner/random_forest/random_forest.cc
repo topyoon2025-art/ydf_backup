@@ -520,7 +520,6 @@ It is probably the most well-known of the Decision Forest training algorithms.)"
           std::vector<int64_t> tree_seeds;
           tree_seeds.reserve(rf_config.num_trees());
 
-
           if (!rf_config.internal().individual_tree_seeds().empty())
           {
             if (rf_config.internal().individual_tree_seeds().size() !=

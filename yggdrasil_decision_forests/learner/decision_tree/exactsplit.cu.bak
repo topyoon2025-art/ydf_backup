@@ -1,0 +1,366 @@
+#include <stdio.h>
+#include <vector>
+#include <chrono>
+#include <limits>
+
+//warm-up kernel
+__global__ void warmup2() {}
+
+__device__ __forceinline__
+float atomicMaxFloat(float* addr, float v)
+{
+#if __CUDA_ARCH__ >= 700
+    return atomicMax(addr, v);
+#else
+    int* ai = reinterpret_cast<int*>(addr);
+    int  old = *ai, assumed;
+    int  nv  = __float_as_int(v);
+    do {
+        assumed = old;
+        if (__int_as_float(old) >= v) break;
+        old = atomicCAS(ai, assumed, nv);
+    } while (assumed != old);
+    return __int_as_float(old);
+#endif
+}
+
+__device__ float entropy(int pos, int neg) {
+    int total = pos + neg;
+    if (total == 0) return 0.0f;
+    float p_pos = float(pos) / total;
+    float p_neg = float(neg) / total;
+    float e = 0.0f;
+    if (p_pos > 0) e -= p_pos * logf(p_pos); // changed from log2f to logf
+    if (p_neg > 0) e -= p_neg * logf(p_neg); // changed from log2f to logf
+    return e;
+}
+
+__global__ void ComputeLabelTotals(
+    const unsigned int* __restrict__ d_sorted_indices,  // [num_proj * proj_size]
+    const unsigned int* __restrict__ d_labels,          // [num_proj * proj_size]
+    int* d_total_pos,                          // [num_proj]
+    int* d_total_neg,                          // [num_proj]
+    int proj_size)
+{
+    int proj_id = blockIdx.y;
+    int local_row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (local_row >= proj_size) return;
+
+    int base = proj_id * proj_size;
+    int label = d_labels[d_sorted_indices[base + local_row]];
+
+    if (label == 1)
+        atomicAdd(&d_total_pos[proj_id], 1);
+    else
+        atomicAdd(&d_total_neg[proj_id], 1);
+}
+
+template<int STRIDE>
+__global__ void ComputePrefixSums(
+    const unsigned int* __restrict__ d_sorted_indices,  // [num_proj * proj_size]
+    const unsigned int* __restrict__ d_labels,          // [num_rows]
+    int* d_prefix_pos,                         // [num_proj * proj_size]
+    int* d_prefix_neg,
+    int logical_rows,                         // [num_proj * proj_size]
+    int proj_size)
+{
+    int logical_row = threadIdx.x + blockIdx.x * blockDim.x;
+    int row = logical_row * STRIDE;
+    //Upper bound check
+    if (row >= proj_size) return;
+    int proj_id = blockIdx.y;
+    int base = proj_id * proj_size;
+    int base_out = proj_id * logical_rows;
+
+    // Inclusive scan (serial for simplicity — parallel version recommended)
+    int pos = 0, neg = 0;
+    for (int i = 0; i < min(row + STRIDE, proj_size); ++i) {
+        int idx = d_sorted_indices[base + i];
+        if (d_labels[idx] == 1) pos++;
+        else neg++;
+    }
+
+    d_prefix_pos[base_out + logical_row] = pos;
+    d_prefix_neg[base_out + logical_row] = neg;
+}
+
+template<int STRIDE>
+__global__ void EntropyGainKernel(
+    const int* __restrict__ d_prefix_pos,      // [num_proj * proj_size / STRIDE]
+    const int* __restrict__ d_prefix_neg,      // [num_proj * proj_size / STRIDE]
+    const int* __restrict__ d_total_pos,       // [num_proj]
+    const int* __restrict__ d_total_neg,       // [num_proj]
+    int* d_block_best_split,                   // [num_proj * num_blocks]
+    float* d_block_best_gain,                  // [num_proj * num_blocks]
+    int proj_size, int logical_rows)
+{
+    extern __shared__ float s_gain[];           // float  [blockDim.x]
+    int* s_split = reinterpret_cast<int*>(&s_gain[blockDim.x]);
+
+    int tid = threadIdx.x;
+    int block_id = blockIdx.x;
+    int proj_id = blockIdx.y;
+    int base = proj_id * logical_rows;
+
+    int total_pos = d_total_pos[proj_id];
+    int total_neg = d_total_neg[proj_id];
+    
+    int logical_rows_per_block = (logical_rows + gridDim.x - 1 ) / gridDim.x;
+    int logical_start = block_id * logical_rows_per_block;
+    int logical_end   = min(logical_start + logical_rows_per_block, logical_rows);
+    int logical_row   = logical_start + tid;              // 0..logical_end-1 per block
+    if (logical_start >= logical_rows) return;
+    bool in_range     = (logical_row < logical_end);
+    float gain = -INFINITY;
+    int split = -1;
+    if (in_range) {
+        int left_pos = d_prefix_pos[base + logical_row];
+        int left_neg = d_prefix_neg[base + logical_row];
+        int right_pos = total_pos - left_pos;
+        int right_neg = total_neg - left_neg;
+        float left_e = entropy(left_pos, left_neg);
+        float right_e = entropy(right_pos, right_neg);
+        float parent = entropy(total_pos, total_neg);
+
+        gain = parent - ((left_pos + left_neg) * left_e + (right_pos + right_neg) * right_e) / float(proj_size);
+        split = min((logical_row + 1) * STRIDE, proj_size) - 1;
+        // if (proj_id == 6 && logical_row == 68) {
+        //     printf("d_prefix_pos[%d]=%d d_prefix_neg[%d]=%d\n", base + logical_row, left_pos, base + logical_row, left_neg);
+        //     printf("EntropyGainKernel Debug Info projection %d logical_row %d:\n", proj_id, logical_row);
+        //     printf("left_pos=%d left_neg=%d right_pos=%d right_neg=%d\n", left_pos, left_neg, right_pos, right_neg);
+        //     printf("left_e=%f right_e=%f parent=%f\n", left_e, right_e, parent);
+        // }
+
+    }
+
+    s_gain[tid] = gain;
+    s_split[tid] = split;
+    __syncthreads();
+
+    // if(proj_id == 2){
+    //     printf("EntropyGainKernel: proj %d block %d logical_row %d gain %f split %d\n",
+    //        proj_id, block_id, logical_row, gain, split);
+    // }
+
+    if (tid == 0) {
+        // printf("total_pos=%d total_neg=%d proj_id=%d block_id=%d logical_start=%d logical_end=%d\n",
+        //        total_pos, total_neg, proj_id, block_id, logical_start, logical_end);
+        float bestGain  = -INFINITY;
+        int   bestSplit = -1;
+        for (int i = 0; i < logical_end - logical_start; ++i){
+            if (s_gain[i] > bestGain) {
+                bestGain  = s_gain[i];
+                bestSplit = s_split[i];
+            }
+        }
+        int out_idx = proj_id * gridDim.x + block_id;
+        d_block_best_gain [out_idx] = bestGain;
+        d_block_best_split[out_idx] = bestSplit;
+        // if(proj_id == 6){
+        // printf("EntropyGainKernel: proj %d block %d best gain %f best split %d\n",
+        //        proj_id, block_id, bestGain, bestSplit);
+        // }
+    }
+}
+
+__global__ void FinalBestSplitReduction(
+    const float* __restrict__ d_block_best_gain,   // [num_proj * num_blocks]
+    const int* __restrict__ d_block_best_split,    // [num_proj * num_blocks]
+    int* d_best_split,                             // [num_proj]
+    float* d_best_gain,
+    float* d_best_threshold,                       // [num_proj]
+    int num_blocks,
+    const unsigned int* __restrict__ d_sorted_indices,  // [num_proj * proj_size]
+    const float* __restrict__ d_col_add_projected,
+    int logical_rows  // [num_proj * proj_size]
+)
+{
+    int proj_id = blockIdx.y;
+    int block_idx = blockIdx.x; 
+    // int tid = threadIdx.x + blockIdx.x * blockDim.x;
+    // int idx = proj_id * num_blocks + tid; 
+
+    if (threadIdx.x == 0) {
+        int idx = proj_id * num_blocks + block_idx;   // element produced by this block
+        float gain  = d_block_best_gain [idx];
+        int   split = d_block_best_split[idx];
+
+        float threshold = 0.5f * (d_col_add_projected[proj_id * logical_rows + split] + 
+                           d_col_add_projected[proj_id * logical_rows + split + 1]);
+
+        float old = atomicMaxFloat(&d_best_gain[proj_id], gain);
+        if (gain > old && gain > 0.f) {              // we set the new max
+            atomicExch(&d_best_split[proj_id], split);
+            atomicExch(&d_best_threshold[proj_id], threshold);
+        } else if (gain == 0.f && old == 0.f) {
+            atomicExch(&d_best_threshold[proj_id], 0.0f);       // tie-breaking: choose lower threshold
+        }
+        if(proj_id == 0){
+        printf("FinalBestSplitReduction: proj %d block %d gain %f split %d (old gain %f)\n",
+            proj_id, block_idx, gain, split, old);
+        printf("FinalBestSplitReduction: proj %d block %d threshold %f\n",
+            proj_id, block_idx, threshold);
+        }
+    }
+}
+
+void EntropySplit(
+    const unsigned int* d_sorted_indices,  // [num_proj * num_rows]
+    const unsigned int* d_labels,          // [num_proj * num_rows]
+    float* h_best_gain, // [num_proj], initial best gain values
+    int* h_best_split,
+    float* h_best_threshold,
+    int num_rows,
+    int num_proj,
+    float* d_col_add_projected  // [num_proj * num_rows]
+    )
+{
+     auto startWarmup = std::chrono::high_resolution_clock::now();
+    warmup2<<<1, 1>>>();
+    cudaDeviceSynchronize();
+    auto endWarmup = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> warmup_duration = endWarmup - startWarmup;
+    printf("Warm-up Time taken EntropySplit: %f ms\n", warmup_duration.count());
+
+    constexpr int STRIDE = 1;
+    int N = num_rows * num_proj;
+
+    // Launch kernel
+    const int blockSize = 256;
+    const int gridX = (num_rows + blockSize - 1) / blockSize;
+    printf("Launching EntropySplit with grid (%d, %d) and block (%d)\n", gridX, num_proj, blockSize);
+    const int gridY = num_proj;
+    dim3 block(blockSize);
+    dim3 grid(gridX, gridY);
+    // First compute total pos/neg for each projection
+    int* d_total_pos;
+    int* d_total_neg;
+    cudaMalloc(&d_total_pos, sizeof(int) * num_proj);
+    cudaMalloc(&d_total_neg, sizeof(int) * num_proj);
+    // Initialize to zero
+    cudaMemset(d_total_pos, 0, sizeof(int) * num_proj);
+    cudaMemset(d_total_neg, 0, sizeof(int) * num_proj);
+    
+//     auto startA = std::chrono::high_resolution_clock::now();
+    ComputeLabelTotals<<<grid, block>>>(
+        d_sorted_indices,
+        d_labels,
+        d_total_pos,
+        d_total_neg,
+        num_rows
+    );
+    cudaDeviceSynchronize();
+//     auto endA = std::chrono::high_resolution_clock::now();
+//     std::chrono::duration<double, std::milli> elapsedA = endA - startA;
+//     printf("ComputeLabelTotals elapsed time: %f ms\n", elapsedA.count());
+    // Copy totals back to host for debugging
+    std::vector<int> h_total_pos(num_proj);
+    std::vector<int> h_total_neg(num_proj);
+    cudaMemcpy(h_total_pos.data(), d_total_pos, sizeof(int) * num_proj, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_total_neg.data(), d_total_neg, sizeof(int) * num_proj, cudaMemcpyDeviceToHost);
+    // for (int i = 0; i < num_proj; ++i) {
+    //     printf("Projection %d: Total pos = %d, Total neg = %d\n", i, h_total_pos[i], h_total_neg[i]);
+    // }
+
+    const int logical_rows = (num_rows + STRIDE - 1) / STRIDE;
+    int total_rows = num_proj * logical_rows;
+    int* d_prefix_pos;
+    int* d_prefix_neg;
+    cudaMalloc(&d_prefix_pos, (total_rows * sizeof(int) ));
+    cudaMalloc(&d_prefix_neg, (total_rows * sizeof(int) ));
+    printf("Total logical rows: %d\n", total_rows);
+    printf("Logical rows per projection: %d\n", logical_rows);
+
+//     auto startB = std::chrono::high_resolution_clock::now();
+    int dimX = (logical_rows + blockSize - 1) / blockSize;
+    dim3 gridDim(dimX, num_proj);
+    ComputePrefixSums<STRIDE><<<gridDim, block>>>(
+    d_sorted_indices, d_labels, d_prefix_pos, d_prefix_neg, logical_rows, num_rows);
+    cudaDeviceSynchronize();
+    // Copy some prefix sums back to host for debugging
+    std::vector<int> h_prefix_pos(total_rows * sizeof(int));
+    std::vector<int> h_prefix_neg(total_rows * sizeof(int));
+    cudaMemcpy(h_prefix_pos.data(), d_prefix_pos, total_rows * sizeof(int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_prefix_neg.data(), d_prefix_neg, total_rows * sizeof(int), cudaMemcpyDeviceToHost);
+    // printf("Computed prefix sums per projection: \n");
+    //for (int i = 0; i < logical_rows * num_proj; ++i) {
+    // for (int i = 400; i < 600; ++i) {    
+    //     printf("Bound %d: Prefix Pos = %d, Prefix Neg = %d\n", i, h_prefix_pos[i], h_prefix_neg[i]);
+    // }
+
+//     auto endB = std::chrono::high_resolution_clock::now();
+//     std::chrono::duration<double, std::milli> elapsedB = endB - startB;
+//     printf("ComputePrefixSums elapsed time: %f ms\n", elapsedB.count());
+
+    size_t shared_mem = sizeof(float) * blockSize + sizeof(int) * blockSize;
+    int total_blocks = num_proj * dimX;
+    int* d_block_best_split;
+    float* d_block_best_gain;
+    cudaMalloc(&d_block_best_split, total_blocks * sizeof(int));
+    cudaMalloc(&d_block_best_gain, total_blocks * sizeof(float));
+
+//     auto startC = std::chrono::high_resolution_clock::now();
+    EntropyGainKernel<STRIDE><<<gridDim, block, shared_mem>>>(
+    d_prefix_pos, d_prefix_neg, d_total_pos, d_total_neg,
+    d_block_best_split, d_block_best_gain, num_rows, logical_rows);
+    cudaDeviceSynchronize();
+//     auto endC = std::chrono::high_resolution_clock::now();
+//     std::chrono::duration<double, std::milli> elapsedC = endC - startC;
+//     printf("EntropyGainKernel elapsed time: %f ms\n", elapsedC.count());
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        printf("Kernel launch error: %s\n", cudaGetErrorString(err));
+    cudaDeviceSynchronize();
+    err = cudaGetLastError();
+    if (err != cudaSuccess)
+        printf("Post-sync CUDA error: %s\n", cudaGetErrorString(err));
+
+ //Allocate device memory
+
+    //(num_rows + blockSize - 1) / blockSize;
+
+    float* d_best_gain;
+    int* d_best_split;
+    float* d_best_threshold;
+    cudaMalloc(&d_best_gain, num_proj * sizeof(float));
+    cudaMalloc(&d_best_split, num_proj * sizeof(int));
+    cudaMalloc(&d_best_threshold, num_proj * sizeof(float));
+    // Copy data to device
+    cudaMemcpy(d_best_gain, h_best_gain, num_proj * sizeof(float), cudaMemcpyHostToDevice);
+
+//     auto startD = std::chrono::high_resolution_clock::now();
+
+   
+    FinalBestSplitReduction<<<gridDim, block>>>(
+    d_block_best_gain, d_block_best_split,
+    d_best_split, d_best_gain, d_best_threshold, dimX, d_sorted_indices, d_col_add_projected, logical_rows);
+    cudaDeviceSynchronize();
+//     auto endD = std::chrono::high_resolution_clock::now();
+//     std::chrono::duration<double, std::milli> elapsedD = endD - startD;
+//     printf("FinalBestSplitReduction elapsed time: %f ms\n", elapsedD.count());
+
+//     printf("Total elapsed time for exact split: %f ms\n", (elapsedA + elapsedB + elapsedC + elapsedD).count());
+
+
+    // Copy results back
+    cudaMemcpy(h_best_split, d_best_split, num_proj * sizeof(int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_best_gain, d_best_gain, num_proj * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_best_threshold, d_best_threshold, num_proj * sizeof(float), cudaMemcpyDeviceToHost);
+    printf("Best splits and gains:\n");
+    for (int i = 0; i < num_proj; ++i) {
+        printf("Projection %d: Best Split = %d, Best Gain = %f, Best Threshold = %f\n", i, h_best_split[i], h_best_gain[i], h_best_threshold[i]);
+    }
+
+    // Cleanup
+    cudaFree(d_total_pos);
+    cudaFree(d_total_neg);
+    cudaFree(d_best_split);
+    cudaFree(d_best_gain);
+    cudaFree(d_best_threshold);
+    cudaFree(d_prefix_pos);
+    cudaFree(d_prefix_neg);
+    cudaFree(d_block_best_split);
+    cudaFree(d_block_best_gain);
+    cudaFree(d_col_add_projected);
+    
+}

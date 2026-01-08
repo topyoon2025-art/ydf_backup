@@ -105,17 +105,17 @@ enable_pcore_only_mode() {
 restore_full_config() {
     print_info "Restoring full CPU configuration..."
     
-    # Re-enable hyperthreading siblings
-    print_info "Re-enabling hyperthreading siblings..."
-    for cpu in 2 4 5 7 9 11; do
-        if [[ -f /sys/devices/system/cpu/cpu$cpu/online ]]; then
-            echo 1 > /sys/devices/system/cpu/cpu$cpu/online 2>/dev/null || true
-        fi
-    done
+    # # Re-enable hyperthreading siblings
+    # print_info "Re-enabling hyperthreading siblings..."
+    # for cpu in 2 4 5 7 9 11; do
+    #     if [[ -f /sys/devices/system/cpu/cpu$cpu/online ]]; then
+    #         echo 1 > /sys/devices/system/cpu/cpu$cpu/online 2>/dev/null || true
+    #     fi
+    # done
     
     # Re-enable E-cores
     print_info "Re-enabling E-cores..."
-    for cpu in {12..21}; do
+    for cpu in {14..23}; do
         if [[ -f /sys/devices/system/cpu/cpu$cpu/online ]]; then
             echo 1 > /sys/devices/system/cpu/cpu$cpu/online 2>/dev/null || true
         fi

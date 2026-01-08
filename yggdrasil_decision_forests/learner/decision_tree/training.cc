@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 Google LLC.
+ * Copyright 2022 Google LLC.ca
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 
 #include "yggdrasil_decision_forests/learner/decision_tree/training.h"
 
@@ -66,6 +67,7 @@
 #include "yggdrasil_decision_forests/utils/random.h"
 #include "yggdrasil_decision_forests/utils/status_macros.h"
 #include "yggdrasil_decision_forests/utils/parallel_chrono.h"
+// #include "yggdrasil_decision_forests/learner/decision_tree/equalwidthsplit.hpp"
 
 
 #ifndef PRINT_PROJECTION_MATRICES_FLAG
@@ -75,6 +77,35 @@
 #ifndef FAST_EQUAL_WIDTH_BINNING_FLAG
   #define FAST_EQUAL_WIDTH_BINNING_FLAG 1
 #endif
+
+#include "absl/time/time.h"
+#include "absl/log/log.h"   // or <glog/logging.h>
+
+/********************************************************************
+ *  Simple per-depth cumulative timer
+ ********************************************************************/
+namespace {
+
+/* One entry per depth.  Resized on demand. */
+static std::vector<absl::Duration> g_depth_time;
+
+/* Ensure the vector is large enough and return the reference
+   to the bucket for the requested depth. */
+inline void AddToDepthBucket(int depth, absl::Duration d) {
+  if (depth >= static_cast<int>(g_depth_time.size())) {
+    g_depth_time.resize(depth + 1, absl::ZeroDuration());
+  }
+  g_depth_time[depth] += d;
+}
+
+void PrintDepthTimes() {
+  for (int d = 0; d < static_cast<int>(g_depth_time.size()); ++d) {
+    LOG(INFO) << "Cumulative time spent at depth " << d << ": "
+              << absl::ToInt64Milliseconds(g_depth_time[d]) << " ms";
+  }
+}
+
+}  // namespace
 
 
 namespace yggdrasil_decision_forests::model::decision_tree
@@ -2312,6 +2343,93 @@ const bool use_equal_width_fast_path =
 // double closing_statements_time = 0;
 // Compute the split score of each threshold.
 // TODO ariel again, why not loop over dense projection. Double check if selected_examples is dense vs. dense post-applyprojection vector
+
+//gpu
+
+// std::vector<int> h_hist0(candidate_splits.size());
+// std::vector<int> h_hist1(candidate_splits.size());
+// std::vector<int> h_hist2(candidate_splits.size());
+// printf("labels: ");
+// for (int i = 0; i < labels.size(); i++) {
+//   printf("%d ", labels[i]);
+// }
+// printf("\n");
+// printf("attributes: ");
+// for (int i = 0; i < attributes.size(); i++) {
+//   printf("%f ", attributes[i]);
+// }
+// printf("\n");
+
+// printf("Min: %f, Max: %f\n", min_value, max_value);
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////version1
+// auto start = std::chrono::high_resolution_clock::now();
+// BuildExactWidthHistogram(attributes.data(), 
+//                          selected_examples.data(), 
+//                          labels.data(), 
+//                          min_value, 
+//                          max_value, 
+//                          selected_examples.size(), 
+//                          candidate_splits.size(),
+//                          h_hist0.data(),
+//                          h_hist1.data(),
+//                          h_hist2.data()
+//                         );
+// auto end = std::chrono::high_resolution_clock::now();
+// std::chrono::duration<double, std::milli> duration = end - start;
+// printf("GPU Time to build exact width histogram (via GPU fn.): %f ms\n", duration.count());
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////version2
+// auto start = std::chrono::high_resolution_clock::now();
+// BuildExactWidthHistogram(d_col_add_projected, 
+//                          d_selected_examples, 
+//                          d_labels, 
+//                          min_value, 
+//                          max_value, 
+//                          selected_examples.size(), 
+//                          candidate_splits.size(),
+//                          h_hist0.data(),
+//                          h_hist1.data(),
+//                          h_hist2.data()
+//                         );
+// auto end = std::chrono::high_resolution_clock::now();
+// std::chrono::duration<double, std::milli> duration = end - start;
+// printf("GPU Time to build exact width histogram (via GPU fn.): %f ms\n", duration.count());
+//////////////////////////////////////////////////////////////////////////////////////////////////////
+// auto start0 = std::chrono::high_resolution_clock::now();
+// for (int split_idx = 0; split_idx < candidate_splits.size(); split_idx++)
+// {
+//   auto &cs = candidate_splits[split_idx];
+//   cs.num_positive_examples_without_weights = h_hist0[split_idx] + 
+//                                              h_hist1[split_idx] + 
+//                                              h_hist2[split_idx];
+//   cs.pos_label_distribution.Add(0, h_hist0[split_idx]);
+//   cs.pos_label_distribution.Add(1, h_hist1[split_idx]); 
+//   cs.pos_label_distribution.Add(2, h_hist2[split_idx]);  
+// }
+// auto end0 = std::chrono::high_resolution_clock::now();
+// std::chrono::duration<double, std::milli> duration0 = end0 - start0;
+// printf("Data copy (via GPU fn.): %f ms\n", duration0.count());
+
+
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// printf("Test: Candidate splits after GPU histogram: \n");
+// for (int split_idx = 0; split_idx < candidate_splits.size(); split_idx++)
+// {
+//   auto &cs = candidate_splits[split_idx];
+//   printf("Threshold: %f, Num pos examples: %d, Label distribution: ", cs.threshold, cs.num_positive_examples_without_weights);
+//   for (int i = 0; i < cs.pos_label_distribution.NumClasses(); i++) {
+//     printf("%f ", cs.pos_label_distribution.count(i));
+//   }
+//   printf("\n");
+// }
+////////////////////////////////////////////////////////////////////////////////////////////
+
+auto startC = std::chrono::high_resolution_clock::now();
 for (const auto example_idx : selected_examples)
 {
   // start = std::chrono::high_resolution_clock::now();
@@ -2328,6 +2446,7 @@ for (const auto example_idx : selected_examples)
   if (std::isnan(attribute)) { attribute = na_replacement; }
 
   // end = std::chrono::high_resolution_clock::now();
+
   // duration = std::chrono::duration<double>(end - start);
   // isnan_time += duration.count();
   // start = std::chrono::high_resolution_clock::now();
@@ -2336,14 +2455,12 @@ for (const auto example_idx : selected_examples)
   if (use_equal_width_fast_path) {
     const int idx = EqualWidthThresholdIndex(
     attribute, min_value, max_value, static_cast<int>(candidate_splits.size()));
-    
-    // Matches the original behavior when upper_bound(...) == begin()
     if (idx < 0) { continue; }
-
     auto& cs = candidate_splits[idx];
     cs.num_positive_examples_without_weights++;
     cs.pos_label_distribution.Add(label, weight);
-  } else {
+  } 
+  else {
   // Existing path for random (or other) threshold types
   auto it_split = std::upper_bound(
   candidate_splits.begin(), candidate_splits.end(), attribute,
@@ -2365,6 +2482,37 @@ for (const auto example_idx : selected_examples)
   // closing_statements_time += duration.count();
   }}
 
+
+  auto endC = std::chrono::high_resolution_clock::now();
+  std::chrono::duration<double, std::milli> durationC = endC - startC;
+  //printf("CPU Time to build exact width histogram: %f ms\n", durationC.count());
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// bool ok = true;
+// for (int k = 0; k < candidate_splits.size(); ++k) {
+//   auto &cs = candidate_splits[k];
+//   int cpu_c0 = static_cast<int>(candidate_splits[k].pos_label_distribution.count(0));  // bin 1
+//   int cpu_c1 = static_cast<int>(candidate_splits[k].pos_label_distribution.count(1));  // bin 1
+//   int cpu_c2 = static_cast<int>(candidate_splits[k].pos_label_distribution.count(2));  // bin 2  
+//     if (cpu_c0 != h_hist0[k] ||
+//         cpu_c1 != h_hist1[k] ||
+//         cpu_c2 != h_hist2[k]) {
+//         ok = false;
+//         std::cerr << "Mismatch at split " << k
+//                   << "  GPU=(" << h_hist0[k] << ',' << h_hist1[k] << ',' << h_hist2[k] << ")"
+//                   << "  CPU=(" << cpu_c0 << ',' <<cpu_c1 << ',' << cpu_c2 << ")"
+//                   << std::endl;
+//     }
+// }
+
+// if (ok)
+//     std::cout << "GPU histogram matches CPU reference for all "
+//               << candidate_splits.size() << " splits!\n";
+// else
+//     std::cout << "Some bins differ – investigate kernel / indexing.\n";
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////
 // std::cout << "Assigning Variables: " << total_assign_variables_time << std::endl;
 // std::cout << "isNan: " << isnan_time << std::endl;
 // std::cout << "Upper Bound: " << upper_bound_time << std::endl;
@@ -2374,6 +2522,7 @@ for (const auto example_idx : selected_examples)
 // duration = std::chrono::duration<double>(end - start);
 // std::cout << "Measuring cost is about: " << duration.count() * selected_examples.size() << std::endl;// << std::endl << std::endl;
 
+//cpu
 for (int split_idx = candidate_splits.size() - 2; split_idx >= 0; split_idx--)
 {
   const auto &src = candidate_splits[split_idx + 1];
@@ -2382,6 +2531,16 @@ for (int split_idx = candidate_splits.size() - 2; split_idx >= 0; split_idx--)
       src.num_positive_examples_without_weights;
   dst.pos_label_distribution.Add(src.pos_label_distribution);
 }
+// printf("Candidate splits after accumulation: \n");
+// for (int split_idx = 0; split_idx < candidate_splits.size(); split_idx++)
+// {
+//   auto &cs = candidate_splits[split_idx];
+//   printf("Threshold: %f, Num pos examples: %d, Label distribution: ", cs.threshold, cs.num_positive_examples_without_weights);
+//   for (int i = 0; i < cs.pos_label_distribution.NumClasses(); i++) {
+//     printf("%f ", cs.pos_label_distribution.count(i));
+//   }
+//   printf("\n");
+// } 
 
 
 /* #region Finalization - takes no time */
@@ -5076,18 +5235,18 @@ return found_split ? SplitSearchResult::kBetterSplitFound
       leaf_examples_rb = SelectedExamplesRollingBuffer::Create(
           leaf_examples.value(), &cache.leaf_example_buffer);
     }
-
     switch (dt_config.growing_strategy_case())
     {
       case proto::DecisionTreeTrainingConfig::kGrowingStrategyLocal:
       {
         const auto constraints = NodeConstraints::CreateNodeConstraints();
-
         // This is the first call - selected_examples_rb should be full bag
-        return NodeTrain(train_dataset, config, config_link, dt_config,
+        absl::Status status = NodeTrain(train_dataset, config, config_link, dt_config,
                         deployment, splitter_concurrency_setup, weights, 1,
                         internal_config, constraints, false, dt->mutable_root(),
                         random, &cache, selected_examples_rb, leaf_examples_rb);
+        PrintDepthTimes();
+        return status;
       }
       break;
       case proto::DecisionTreeTrainingConfig::kGrowingStrategyBestFirstGlobal:
@@ -5102,6 +5261,7 @@ return found_split ? SplitSearchResult::kBetterSplitFound
   }
 
   // Doesn't itself show up as non-trivial runtime in profiling
+
   absl::Status NodeTrain(
       const dataset::VerticalDataset &train_dataset,
       const model::proto::TrainingConfig &config,
@@ -5117,22 +5277,7 @@ return found_split ? SplitSearchResult::kBetterSplitFound
       SelectedExamplesRollingBuffer selected_examples,
       std::optional<SelectedExamplesRollingBuffer> leaf_examples)
   {
-    #ifdef CHRONO_ENABLED
-      using namespace yggdrasil_decision_forests::chrono_prof;
-      DepthScope depth_guard;
-
-      const int t = tls_ctx.cur_tree;
-      const int d = tls_ctx.cur_depth;
-      if (t >= 0) {
-        if (d >= node_cnt()[t].size()) {           // grow once if new depth
-          node_cnt()[t].resize(d + 1);
-          sample_cnt()[t].resize(d + 1);
-        }
-        node_cnt()[t][d]++;
-        sample_cnt()[t][d] += selected_examples.size();
-      }
-    #endif
-
+    const absl::Time t_start = absl::Now();
     /* #region Exit Conditions */
     if (selected_examples.empty())
       { return absl::InternalError("No examples fed to the node trainer"); }
@@ -5350,6 +5495,7 @@ return found_split ? SplitSearchResult::kBetterSplitFound
     if constexpr (PRINT_PROJECTION_MATRICES) {
       std::cout << "\nStarting work on Positive child" << std::endl;
     }
+    AddToDepthBucket(depth, absl::Now() - t_start);
     RETURN_IF_ERROR(
         NodeTrain(train_dataset, config, config_link, dt_config, deployment,
                   splitter_concurrency_setup, weights, depth + 1, internal_config,
@@ -5373,9 +5519,12 @@ return found_split ? SplitSearchResult::kBetterSplitFound
                       ? std::optional<SelectedExamplesRollingBuffer>(
                             node_only_example_split->negative_examples)
                       : std::nullopt));
-
     return absl::OkStatus();
   }
+  
+  
+    
+
 
   absl::Status ApplyConstraintOnNode(const NodeConstraints &constraint,
                                      NodeWithChildren *node)
@@ -5538,13 +5687,15 @@ return found_split ? SplitSearchResult::kBetterSplitFound
         const float max_value, utils::RandomEngine *random)
     { // TODO is max value gotten for free from ApplyProjection?
       STATUS_CHECK_GE(num_splits, 0);
+
       std::vector<float> candidate_splits(num_splits);
+     
       switch (type)
       {
       case proto::NumericalSplit::HISTOGRAM_RANDOM:
       {
-        std::uniform_real_distribution<float> threshold_distribution(min_value,
-                                                                     max_value);
+        std::uniform_real_distribution<float> threshold_distribution(min_value, max_value);
+
         for (auto &candidate_split : candidate_splits)
         {
           candidate_split = threshold_distribution(*random);
@@ -5600,6 +5751,12 @@ return found_split ? SplitSearchResult::kBetterSplitFound
       // insignificant.
       //
       // This generates an error in unit testing and a warning otherwise.
+      // printf("Checking split consistency...\n");
+      // printf("Num examples: %d\n", examples.size());
+      // printf("Num positive examples (from split evaluation): %d\n", example_split.num_positive());
+      // printf("Num positive examples (from split learning): %d\n", condition.num_pos_training_examples_without_weight());
+
+
       if (examples_are_training_examples &&
           ABSL_PREDICT_FALSE(
               (example_split.num_positive() !=
@@ -5643,5 +5800,6 @@ return found_split ? SplitSearchResult::kBetterSplitFound
     }
 
   } // namespace internal
+  
 
 } // namespace yggdrasil_decision_forests::model::decision_tree

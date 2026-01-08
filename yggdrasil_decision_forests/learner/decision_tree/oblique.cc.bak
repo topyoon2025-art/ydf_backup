@@ -1,0 +1,1939 @@
+/*
+ * Copyright 2022 Google LLC.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "yggdrasil_decision_forests/learner/decision_tree/oblique.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <type_traits>
+#include <utility>
+#include <vector>
+#include <iterator>
+
+
+#include "absl/container/btree_set.h"
+#include "absl/log/log.h"
+#include "absl/random/distributions.h"
+#include "absl/random/random.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/types/span.h"
+#include "Eigen/Dense"
+#include "Eigen/Eigenvalues"
+#include "yggdrasil_decision_forests/dataset/data_spec.pb.h"
+#include "yggdrasil_decision_forests/dataset/types.h"
+#include "yggdrasil_decision_forests/dataset/vertical_dataset.h"
+#include "yggdrasil_decision_forests/dataset/vertical_dataset_io.h"
+#include "yggdrasil_decision_forests/learner/abstract_learner.pb.h"
+#include "yggdrasil_decision_forests/learner/decision_tree/decision_tree.pb.h"
+#include "yggdrasil_decision_forests/learner/decision_tree/label.h"
+#include "yggdrasil_decision_forests/learner/decision_tree/training.h"
+#include "yggdrasil_decision_forests/learner/decision_tree/utils.h"
+#include "yggdrasil_decision_forests/model/decision_tree/decision_tree.pb.h"
+#include "yggdrasil_decision_forests/utils/logging.h"
+#include "yggdrasil_decision_forests/utils/random.h"
+#include "yggdrasil_decision_forests/utils/parallel_chrono.h"
+#include <fstream>
+#include <iomanip>
+#include <cuda_runtime.h>
+#include <curand_kernel.h>
+#include <cublas_v2.h>
+#include "yggdrasil_decision_forests/learner/decision_tree/thrust.hpp"
+#include "yggdrasil_decision_forests/learner/decision_tree/randomprojection.hpp"
+#include "yggdrasil_decision_forests/learner/decision_tree/gpu_init.hpp"
+#include "yggdrasil_decision_forests/learner/decision_tree/entropysplit.hpp"
+#include "yggdrasil_decision_forests/learner/decision_tree/exactwidthhistogram.hpp"
+
+
+#ifndef PRINT_PROJECTION_MATRICES_FLAG
+  #define PRINT_PROJECTION_MATRICES_FLAG 0
+#endif
+
+#ifndef ALLOW_EMPTY_PROJECTIONS_FLAG
+  #define ALLOW_EMPTY_PROJECTIONS_FLAG 0 // By default, match Treeple, which skips those projections
+#endif
+
+#ifndef SLOW_SAMPLE_PROJECTIONS_FLAG
+  #define SLOW_SAMPLE_PROJECTIONS_FLAG 0
+#endif
+
+
+namespace yggdrasil_decision_forests {
+namespace model {
+namespace decision_tree {
+
+static constexpr bool PRINT_PROJECTION_MATRICES = PRINT_PROJECTION_MATRICES_FLAG;
+static constexpr bool ALLOW_EMPTY_PROJECTIONS = ALLOW_EMPTY_PROJECTIONS_FLAG;
+static constexpr bool SLOW_SAMPLE_PROJECTIONS = SLOW_SAMPLE_PROJECTIONS_FLAG;
+
+namespace {
+using std::is_same;
+
+using Projection = internal::Projection;
+using ProjectionEvaluator = internal::ProjectionEvaluator;
+using LDACache = internal::LDACache;
+}
+
+
+// Already in splitter_scanner.h . Apparently it carries from all the way there
+// static constexpr bool MEASURE_CHRONO_TIMES = true;
+
+// TODO Ariel - important for access pattern
+/* #region Extract() - select out vector Indices at positions */
+
+template <typename T>
+std::vector<T> Extract(const std::vector<T>& values,
+                       const absl::Span<const UnsignedExampleIdx> selected) {
+  if (values.empty()) {
+    return {};
+  }
+  std::vector<T> extracted(selected.size());
+  for (size_t selected_idx = 0; selected_idx < selected.size();
+       selected_idx++) {
+    extracted[selected_idx] = values[selected[selected_idx]];
+  }
+  return extracted;
+}
+
+template std::vector<int32_t> Extract<int32_t>(
+    const std::vector<int32_t>& values,
+    const absl::Span<const UnsignedExampleIdx> selected);
+
+template std::vector<float> Extract<float>(
+    const std::vector<float>& values,
+    const absl::Span<const UnsignedExampleIdx> selected);
+
+std::vector<int32_t> ExtractLabels(
+    const ClassificationLabelStats& labels,
+    const absl::Span<const UnsignedExampleIdx> selected) {
+  return Extract(labels.label_data, selected);
+}
+
+std::vector<float> ExtractLabels(
+    const RegressionLabelStats& labels,
+    const absl::Span<const UnsignedExampleIdx> selected) {
+  return Extract(labels.label_data, selected);
+}
+
+GradientAndHessian ExtractLabels(
+    const RegressionHessianLabelStats& labels,
+    const absl::Span<const UnsignedExampleIdx> selected) {
+  return {/*.gradient_data =*/Extract(labels.gradient_data, selected),
+          /*.hessian_data =*/Extract(labels.hessian_data, selected)};
+}
+
+/* #endregion */
+
+
+int GetNumProjections(const proto::DecisionTreeTrainingConfig& dt_config,
+                      const int num_numerical_features) {
+  if (num_numerical_features <= 1) {
+    // Note: if there is only one feature, all the projections are the same.
+    return 1;
+  }
+  const int max_num_projections =
+      dt_config.sparse_oblique_split().max_num_projections();
+
+  const int min_num_projections =
+      std::min(dt_config.sparse_oblique_split().min_num_projections(),
+               num_numerical_features);
+
+  const int target_num_projections =
+      0.5 + std::ceil(std::pow(
+                num_numerical_features,
+                dt_config.sparse_oblique_split().num_projections_exponent()));
+
+  // return std::max(std::min(target_num_projections, max_num_projections),
+  //                 min_num_projections);
+  return std::max(std::min(10000, max_num_projections),
+                  min_num_projections);
+}
+
+
+
+
+// Ariel - Main Loop over Projections
+template <typename LabelStats>
+absl::StatusOr<bool> FindBestConditionSparseObliqueTemplate(
+    const dataset::VerticalDataset& train_dataset,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    const std::vector<float>& weights,
+    const model::proto::TrainingConfig& config,
+    const model::proto::TrainingConfigLinking& config_link,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const proto::Node& parent,
+    const InternalTrainConfig& internal_config,
+    const LabelStats& label_stats,
+    const std::optional<int>& override_num_projections,
+    const NodeConstraints& constraints,
+    proto::NodeCondition* best_condition,
+    utils::RandomEngine* random,
+    SplitterPerThreadCache* cache) {
+
+
+
+  /* #region Initializations */
+
+  // ---------- basic sanity‑checks --------------------
+  if (!weights.empty()) {
+    DCHECK_EQ(weights.size(), train_dataset.nrow());
+  }
+  if (config_link.numerical_features().empty()) {
+    return false;
+  }
+
+  // Decide Num Projections
+  int num_projections = override_num_projections.has_value()
+      ? override_num_projections.value()
+      : GetNumProjections(dt_config, config_link.numerical_features_size());
+
+  const float projection_density =
+      dt_config.sparse_oblique_split().projection_density_factor() /
+      config_link.numerical_features_size();
+
+  ProjectionEvaluator projection_evaluator(train_dataset,
+                                           config_link.numerical_features());
+
+  const auto selected_labels = ExtractLabels(label_stats, selected_examples);
+
+
+  std::vector<float> selected_weights;
+  if (!weights.empty()) {
+    selected_weights = Extract(weights, selected_examples);
+  }
+
+  std::vector<UnsignedExampleIdx> dense_example_idxs(selected_examples.size());
+  std::iota(dense_example_idxs.begin(), dense_example_idxs.end(), 0);
+
+  auto& projection_values = cache->projection_values;
+
+  Projection best_projection, current_projection;
+  float best_threshold = 0.f;
+  const int num_features = config_link.numerical_features_size();
+
+  static bool first_call = true;
+  static int node_counter = 0;
+  std::ofstream log;
+
+  // For printing Projection Matrix
+  using SparseProjection = std::vector<std::pair<int, float>>;
+  std::vector<SparseProjection> projection_buffer;
+  if constexpr (PRINT_PROJECTION_MATRICES) {
+    projection_buffer.reserve(num_projections);
+  }
+
+  if constexpr (HARD_CODE_1000_PROJECTIONS) { num_projections = 1000; }
+  printf("num_projections: %d\n", num_projections);
+
+  /* #endregion */
+
+  proto::DecisionTreeTrainingConfig new_dt_config = dt_config; // TODO pick better name
+  
+  // Automatically swap betw. Histogramming and Sorting based on which is faster for given amount of data
+  if constexpr (ENABLE_DYNAMIC_HISTOGRAMMING != 0) {
+    // Magic number - chosen empirically https://docs.google.com/spreadsheets/d/1k0Td119py6Z_crJPdpt6iggWten86KRtYqSrQmcHhJM/edit?usp=sharing
+    if (dense_example_idxs.size() > 1536) {
+      if constexpr (ENABLE_DYNAMIC_HISTOGRAMMING == 2)
+        new_dt_config.mutable_numerical_split()->set_type(yggdrasil_decision_forests::model::decision_tree::proto::NumericalSplit_Type_HISTOGRAM_RANDOM);
+      else if (ENABLE_DYNAMIC_HISTOGRAMMING == 1)
+       new_dt_config.mutable_numerical_split()->set_type(yggdrasil_decision_forests::model::decision_tree::proto::NumericalSplit_Type_HISTOGRAM_EQUAL_WIDTH);
+      
+      new_dt_config.mutable_numerical_split()->set_num_candidates(256);
+    }
+  }
+
+
+  //Call GPU once per depth not per node - next step
+  //Change selected examples - next step
+
+  //Each nod in the tree, 
+  //1st implementation 
+  //move the data to gpu here
+  //selected_examples
+  //labels
+  //train_dataset
+
+  ///////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////
+
+
+  //printf("train_dataset: num rows: %d, num cols: %d\n", train_dataset.nrow(), train_dataset.ncol());
+
+  // printf("labels_data: ");
+  // for (int i = 0; i < selected_examples.size(); i++) {
+  //   printf("%d ", labels_data[i]);
+  // }
+  // std::cout << std::endl;
+
+  // printf("flat_data: ");
+  // for (int i = 0; i < selected_examples.size(); i++) {
+  //   printf("%f ", flat_data[i]);
+  // }
+  // std::cout << std::endl;
+  
+  // printf("Selected examples from oblique: ");
+  // for (int i = 0; i < selected_examples.size(); i++) {
+  //   printf("%d ", selected_examples[i]);
+  // }
+  // std::cout << std::endl;
+  printf("Numerical Split Type: %d\n", dt_config.numerical_split().type());
+  std::cout << "Number of numerical split candidates: "
+          << dt_config.numerical_split().num_candidates() << std::endl;
+
+  auto startInit = std::chrono::high_resolution_clock::now();
+  GpuInit();   // change default if you like
+  auto endInit = std::chrono::high_resolution_clock::now();
+  std::chrono::duration<double, std::milli> init_duration = endInit - startInit;
+  printf("Init Time taken: %f ms\n", init_duration.count());
+  auto startGPU = std::chrono::high_resolution_clock::now();
+
+  ///////////////////////////////////////////////////////////////////////////////////////
+  ///Get CPU Sample and Apply Projections Loop///////////////////////////////////////
+  std::vector<std::vector<int>> projection_col_idx;//Stores column indices per projection for GPU function
+  std::vector<std::vector<float>> projection_weights;//Stores weights per column per projection for GPU function
+  auto startSample = std::chrono::high_resolution_clock::now();
+  double totalCPUApply = 0;
+  std::vector<Projection> current_projections;
+  for (int proj_idx = 0; proj_idx < num_projections; ++proj_idx) {
+      int8_t monotonic = 0;
+      SampleProjection(config_link.numerical_features(), dt_config,
+                      train_dataset.data_spec(), config_link, projection_density,
+                      &current_projection, &monotonic, random);
+      //current_projection.front().attribute_idx;
+      if (current_projection.empty()) {  // now the test can be true
+        printf("projection %d empty\n", proj_idx);
+        continue;                      // skip to next proj_idx
+      }
+      // printf("current_projection.front().attribute_idx: %d \n", current_projection.front().attribute_idx);
+      // if (current_projection.empty())   // nothing in this projection
+      //   continue;
+      current_projections.push_back(current_projection);
+      projection_col_idx.emplace_back();
+      projection_weights.emplace_back();
+
+        for (const auto& feat : current_projection) {
+          projection_col_idx.back().push_back(feat.attribute_idx);
+          projection_weights.back().push_back(feat.weight);
+          // projection_col_idx[proj_idx].push_back(feat.attribute_idx);
+          // projection_weights[proj_idx].push_back(feat.weight);
+          //printf("(%d, %f) ", feat.attribute_idx, feat.weight);
+        }  
+
+        ///////////////CPU Apply Projection - for verification only///////////////////
+        // auto startCPUApply = std::chrono::high_resolution_clock::now();
+        // RETURN_IF_ERROR( // ApplyProjection
+        //   projection_evaluator.Evaluate(current_projection, selected_examples, &projection_values)
+        // );
+        // auto endCPUApply = std::chrono::high_resolution_clock::now();
+        // std::chrono::duration<double, std::milli> cpuapply_duration = endCPUApply- startCPUApply;
+        // totalCPUApply += cpuapply_duration.count();
+        // printf("Projection values from CPU[%d]: \n", proj_idx);
+        // for (int i = 0; i < selected_examples.size(); i++) {
+        //   printf("%f ", projection_values[i]);        
+        // }
+        // std::cout << std::endl; 
+        //////////////////////////////////////////////////////////////////////////
+      
+  } 
+  printf("Current_Projections size: %d\n", current_projections.size());
+  for (int i = 0; i < current_projections.size(); i++) {
+      for (int j = 0; j < current_projections[i].size(); j++) {
+          printf("Projection %d: ", i);
+          printf("(%d, %f) ", current_projections[i][j].attribute_idx, current_projections[i][j].weight);
+      } 
+  }
+  std::cout << std::endl;
+  //printf("CPU Apply Projection Time taken : %f ms\n",totalCPUApply);
+      // printf("Project idx before: ");
+      // std::cout << std::endl;
+      // for (int proj_idx = 0; proj_idx < projection_col_idx.size(); ++proj_idx) {
+      //     printf("proj %d: ", proj_idx);
+      //     for (int i = 0; i < projection_col_idx[proj_idx].size(); i++) {
+      //         printf("%d ", projection_col_idx[proj_idx][i]);
+      //     }
+      //     std::cout << std::endl;
+      // }
+      // std::cout << std::endl;
+
+      // printf("Project weights before: ");
+      // std::cout << std::endl; 
+      // for (int proj_idx = 0; proj_idx < projection_weights.size(); ++proj_idx) {
+      //     printf("proj %d: ", proj_idx);
+      //     for (int i = 0; i < projection_weights[proj_idx].size(); i++) {
+      //         printf("%f ", projection_weights[proj_idx][i]);
+      //     }
+      //     std::cout << std::endl;
+      // }
+      // std::cout << std::endl;
+    // Remove empty projections
+    // projection_col_idx.erase(std::remove_if(projection_col_idx.begin(), projection_col_idx.end(),
+    //                     [](const std::vector<int>& v) { return v.empty(); }),
+    //                     projection_col_idx.end());
+    // projection_weights.erase(std::remove_if(projection_weights.begin(), projection_weights.end(),
+    //                         [](const std::vector<float>& v) { return v.empty(); }),
+    //                         projection_weights.end());
+
+      // printf("Project idx after: ");
+      // std::cout << std::endl;
+      // for (int proj_idx = 0; proj_idx < projection_col_idx.size(); ++proj_idx) {
+      //     printf("proj %d: ", proj_idx);
+      //     for (int i = 0; i < projection_col_idx[proj_idx].size(); i++) {
+      //         printf("%d ", projection_col_idx[proj_idx][i]);
+      //     }
+      //     std::cout << std::endl;
+      // }
+      // std::cout << std::endl;
+
+      // printf("Project weights after: ");
+      // std::cout << std::endl; 
+      // for (int proj_idx = 0; proj_idx < projection_weights.size(); ++proj_idx) {
+      //     printf("proj %d: ", proj_idx);
+      //     for (int i = 0; i < projection_weights[proj_idx].size(); i++) {
+      //         printf("%f ", projection_weights[proj_idx][i]);
+      //     }
+      //     std::cout << std::endl;
+      // }
+      // std::cout << std::endl; 
+auto endSample = std::chrono::high_resolution_clock::now();
+std::chrono::duration<double, std::milli> sample_duration = endSample- startSample;
+printf("Sample prep Time taken: %f ms\n", sample_duration.count());
+printf("CPU Apply Projection Time taken: %f ms\n", totalCPUApply);
+
+//// Global variables
+const UnsignedExampleIdx* selected_examples_ptr = nullptr; //global pointer
+const UnsignedExampleIdx* labels_ptr = nullptr; //global pointer
+const float* flat_data_ptr = nullptr; //global pointer
+int* d_labels = nullptr;
+float* d_flat_data = nullptr;
+UnsignedExampleIdx* d_selected_examples;
+float* d_col_add_projected = nullptr;
+////
+
+auto startData = std::chrono::high_resolution_clock::now();
+/////To get data from dataset to flat arrays including labels for GPU Processing
+  //std::vector<UnsignedExampleIdx> labels_data(train_dataset.nrow());//For labels
+  // const auto* categorical_col =
+  //         train_dataset.ColumnWithCast<yggdrasil_decision_forests::dataset::VerticalDataset::CategoricalColumn>(train_dataset.ncol()-1);
+  // const auto& dataset_labels = categorical_col->values();
+  // for (int row = 0; row < train_dataset.nrow(); ++row) {
+  //     labels_data[row] = dataset_labels[row];
+  // }
+
+  // std::vector<float> flat_data(train_dataset.nrow() * (train_dataset.ncol() - 1));//exclude label column,features only
+  // for (int col = 0; col < train_dataset.ncol() - 1; ++col) {
+  //   // if (!train_dataset.data_spec().columns(col).has_numerical()) {
+  //     const auto* numerical_col =
+  //         train_dataset.ColumnWithCast<yggdrasil_decision_forests::dataset::VerticalDataset::NumericalColumn>(col);
+  //     const auto& dataset_values = numerical_col->values();
+  //     for (int row = 0; row < train_dataset.nrow(); ++row) {
+  //     // Column-major: consecutive elements in memory are from the same column
+  //     flat_data[(col) * train_dataset.nrow() + row] = dataset_values[row];
+  //     }
+  // }
+  // std::vector<float> dataprep(10);
+  // cudaMemcpy(dataprep.data(), yggdrasil_decision_forests::dataset::d_global_flat_data,  10 * sizeof(float), cudaMemcpyDeviceToHost);
+  // printf("global flat data: \n");
+  // for (int i = 0; i < 10; i++){ 
+  // printf(" %f, ", dataprep[i]);
+  // }
+  // printf("\n");
+
+
+  // std::vector<unsigned int> labelprep(10000);
+  // cudaMemcpy(labelprep.data(), yggdrasil_decision_forests::dataset::d_global_labels_data,  10000 * sizeof(unsigned int), cudaMemcpyDeviceToHost);
+  // printf("global labels data: \n");
+  // for (int i = 5000; i < 5010; i++){ 
+  // printf(" %d, ", labelprep[i]);
+  // }
+  // printf("\n");
+  
+/////////////////////////////////////////////////////////////////////////////
+auto endData = std::chrono::high_resolution_clock::now();
+std::chrono::duration<double, std::milli> data_duration = endData- startData;
+printf("Data prep Time taken: %f ms\n", data_duration.count());
+
+//printf("Selected examples size: %d \n", selected_examples.size());
+// auto startGlobal = std::chrono::high_resolution_clock::now();
+// //This possible even outer loop
+// // flat_data_ptr = flat_data.data();
+// // cudaMalloc(&d_flat_data, train_dataset.nrow() * (train_dataset.ncol() - 1) * sizeof(float));
+// // cudaMemcpy(d_flat_data, flat_data_ptr, train_dataset.nrow() * (train_dataset.ncol() - 1) * sizeof(float), cudaMemcpyHostToDevice);
+
+// labels_ptr = labels_data.data();
+// cudaMalloc(&d_labels, train_dataset.nrow() * sizeof(int));
+// cudaMemcpy(d_labels, labels_ptr, train_dataset.nrow() * sizeof(int), cudaMemcpyHostToDevice);
+/////////////////////////////////
+// auto endGlobal = std::chrono::high_resolution_clock::now();
+// std::chrono::duration<double, std::milli> global_duration = endGlobal- startGlobal;
+// printf("Global malloc Time taken: %f ms\n", global_duration.count());
+
+auto startNode = std::chrono::high_resolution_clock::now();
+//This needs to stay inside node loop
+selected_examples_ptr = selected_examples.data();
+
+printf("Selected examples size: %d \n", static_cast<int>(selected_examples.size()));
+// printf("Selected examples: \n");
+// for (int i = 0; i < selected_examples.size(); i++) {
+//     printf("%d ", selected_examples[i]);
+// }
+// std::cout << std::endl;
+
+std::vector<UnsignedExampleIdx> h_row_ids(selected_examples.size() * projection_col_idx.size());
+for (int p = 0; p < projection_col_idx.size(); ++p) {
+    std::copy(selected_examples.begin(),                 // 0 … N-1 (or any
+              selected_examples.end(),                   //  subset you chose)
+              h_row_ids.begin() + p * selected_examples.size());         // write slice p
+}
+printf("Projection col idx size test: %d \n", static_cast<int>(projection_col_idx.size()));
+cudaMalloc(&d_selected_examples, selected_examples.size() * projection_col_idx.size()* sizeof(unsigned int));
+cudaMemcpy(d_selected_examples, h_row_ids.data(), selected_examples.size() * projection_col_idx.size() * sizeof(unsigned int), cudaMemcpyHostToDevice);
+cudaMalloc(&d_col_add_projected, selected_examples.size() * projection_col_idx.size() * sizeof(float)); //num_rows * num_proj
+///////////////////////////////////////
+auto endNode = std::chrono::high_resolution_clock::now();
+std::chrono::duration<double, std::milli> node_duration = endNode- startNode;
+printf("Node malloc Time taken: %f ms\n", node_duration.count());
+
+///////////////////////////////GPU Apply Projections Loop///////////////////////////////////////
+float* gpu_projection_values = nullptr;
+//std::vector<float> gpu_projection_values (selected_examples.size() * projection_col_idx.size()); //projection values per projection
+cudaMallocHost(&gpu_projection_values, selected_examples.size() * projection_col_idx.size() * sizeof(float));
+
+bool verbose = false; 
+auto startApply = std::chrono::high_resolution_clock::now();
+
+ApplyProjectionColumnADD (yggdrasil_decision_forests::dataset::d_global_flat_data,
+                          d_selected_examples,//selected examples indices
+                          d_col_add_projected,
+                          gpu_projection_values, //projection_values per projection
+                          projection_col_idx,
+                          projection_weights,
+                          selected_examples.size(),  //num_selected_examples_row
+                          projection_col_idx.size(), //num_proj
+                          train_dataset.nrow(), //num_total_rows
+                          verbose);
+auto endApplyProj = std::chrono::high_resolution_clock::now();
+std::chrono::duration<double, std::milli> applyproj_duration = endApplyProj - startApply;
+printf("GPU Apply Projection Time taken: %f ms\n", applyproj_duration.count());
+
+// printf("Projection values from GPU: \n");
+// for (int p = 0; p < projection_col_idx.size(); ++p) {
+//     printf("GPU Projection [%d] values:\n", p);
+//     for (int r = 0; r < selected_examples.size(); ++r) {
+//         // Column-major: each projection's values are consecutive for all selected examples
+//         printf("%f ", gpu_projection_values[p * selected_examples.size() + r]);
+//     }
+//     std::cout << std::endl;
+// }
+auto endApply = std::chrono::high_resolution_clock::now();
+std::chrono::duration<double, std::milli> apply_duration = endApply - startApply;
+printf("GPU Apply Projection Time taken: %f ms\n", apply_duration.count());
+//printf("Projection col idx size: %d \n", static_cast<int>(projection_col_idx.size()));
+
+// std::vector<unsigned int> h_row_ids(selected_examples.size() * projection_col_idx.size());
+//     for (int proj = 0; proj < projection_col_idx.size(); ++proj) {
+//         for (int row = 0; row < selected_examples.size(); ++row) {
+//             int idx = proj * selected_examples.size()+ row;
+//             h_row_ids[idx] = row;  // local row index
+//         }
+//     }
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+if (dt_config.numerical_split().type() == proto::NumericalSplit::EXACT) {
+    ThrustSortIndicesOnly(d_col_add_projected, d_selected_examples, selected_examples.size(), projection_col_idx.size());
+
+    std::vector<float> h_best_gain(projection_col_idx.size(), -std::numeric_limits<float>::infinity());
+    std::vector<int> h_best_split(projection_col_idx.size(), -1);
+    std::vector<float> h_best_threshold(projection_col_idx.size(), 0.0f);
+    auto startSplit = std::chrono::high_resolution_clock::now();
+    EntropySplit(d_selected_examples, 
+                yggdrasil_decision_forests::dataset::d_global_labels_data, 
+                h_best_gain.data(), 
+                h_best_split.data(),
+                h_best_threshold.data(), 
+                selected_examples.size(), 
+                projection_col_idx.size(),
+                d_col_add_projected
+                );
+    cudaDeviceSynchronize();
+    auto endSplit = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> split_duration = endSplit - startSplit;
+    printf("GPU Entropy Split Time taken: %f ms\n", split_duration.count());
+
+    // Print results
+      // for (int j = 0; j < num_proj; ++j) {
+      //     std::cout << "Projection " << j << ", Best gain: " << h_best_gain[j] << "\n";
+      //     std::cout << "Projection " << j << ", Best split index: " << h_best_split[j] << "\n";    
+      // }
+
+    // printf("projection_col_idx.size(): %d \n", projection_col_idx.size());
+    // for (int p = 0; p < num_projections; ++p) {
+    //     if (!projection_col_idx[p].empty()) {
+    //         printf("projection col idx: %d \n", projection_col_idx[p].front());
+
+    //     }
+    //   }
+
+    // printf("projection_col_idx.size(): %d \n", static_cast<int>(projection_col_idx.size()));
+
+    // for (int p = 0; p < num_projections; ++p) {
+    //     if (!projection_col_idx[p].empty()) {
+    //         printf("Projection %d column indices (size: %d):\n", p, static_cast<int>(projection_col_idx[p].size()));
+    //         for (int i = 0; i < projection_col_idx[p].size(); ++i) {
+    //             printf("  col_idx[%d] = %d\n", i, projection_col_idx[p][i]);
+    //         }
+    //     } else {
+    //         printf("Projection %d has no column indices.\n", p);
+    //     }
+    // }
+
+    // printf("projection weights size: %d \n", projection_weights.size());     
+    // for (int p = 0; p < num_projections; ++p) {
+    //     if (!projection_weights[p].empty()) {
+    //         printf("Projection %d weights (size: %d):\n", p, static_cast<int>(projection_weights[p].size()));
+    //         for (int i = 0; i < projection_weights[p].size(); ++i) {
+    //             printf("  weight[%d] = %.6f\n", i, projection_weights[p][i]);
+    //         }
+    //     } else {
+    //         printf("Projection %d has no weights.\n", p);
+    //     }
+    // }
+
+    // for (int p = 0; p < projection_col_idx.size(); ++p) {
+    //     printf("GPU Projection [%d] values:\n", p);
+    //     for (int r = 0; r < selected_examples.size(); ++r) {
+    //         // Column-major: each projection's values are consecutive for all selected examples
+    //         printf("%f ", r, gpu_projection_values[p * selected_examples.size() + r]);
+    //     }
+    //     std::cout << std::endl;
+    // }
+
+    // std::cout << std::endl;
+    int best_proj = -1;
+    int best_split = -1;
+    auto max_gain = std::max_element(h_best_gain.begin(), h_best_gain.end());
+    if (max_gain != h_best_gain.end()) {
+        best_proj = std::distance(h_best_gain.begin(), max_gain);
+        best_threshold = h_best_threshold[best_proj];
+        best_projection = current_projections[best_proj];
+        best_split = h_best_split[best_proj];
+        //printf("Max gain: %f at projection index: %d\n", *max_gain, best_proj);
+    }
+    printf("Best split index: %d \n", best_split);
+    best_condition->mutable_condition()->mutable_higher_condition()->set_threshold(best_threshold);
+    printf("Attribute idx of best projection: %d \n", best_projection.front().attribute_idx);
+    best_condition->set_attribute(best_projection.front().attribute_idx);
+    best_condition->set_num_training_examples_with_weight(selected_examples.size());
+    best_condition->set_num_training_examples_without_weight(selected_examples.size());
+    best_condition->set_num_pos_training_examples_with_weight(selected_examples.size() - best_split - 1);
+    best_condition->set_num_pos_training_examples_without_weight(selected_examples.size() - best_split - 1);
+
+    // auto endEval = std::chrono::high_resolution_clock::now();
+    // std::chrono::duration<double, std::milli> eval_duration = endEval - startEval;
+    // printf("Eval Projection Time taken: %f ms\n", eval_duration.count());
+    //printf("Eval Prep Projection Time taken: %f ms\n", totalCPUEval);
+
+    // printf("CPU\n");
+    // printf("best_threshold: %f\n", best_threshold0);
+    // printf("best_projection idx: %d \n", best_proj0);
+    printf("GPU\n");
+    printf("best_threshold: %f\n", best_threshold);
+    printf("best_projection idx: %d \n", best_proj);
+
+    LOG(INFO) << "Best condition selected:\n"
+              << best_condition->DebugString();
+    
+    //cudaFree(d_labels);
+    //cudaFree(d_flat_data);    
+    //cudaFree(d_selected_examples);
+    cudaFree(d_col_add_projected);
+    auto endGPU = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> gpu_duration = endGPU - startGPU;
+    printf("GPU Projection Time taken: %f ms\n", gpu_duration.count());
+}
+    
+
+/* #region ---------- MAIN LOOP with GPU part ------------------ */
+
+// float best_threshold0 = 0.0f;
+// int best_proj0 = -1;  
+// double totalCPUEval = 0;
+// auto startEval = std::chrono::high_resolution_clock::now();  
+// for (int proj_idx = 0; proj_idx < projection_col_idx.size(); ++proj_idx) {
+//   int8_t monotonic = 0;
+//   const float* projection_slice = gpu_projection_values + proj_idx * selected_examples.size();
+//   absl::Span<const float> projection_span(projection_slice, selected_examples.size());
+//   std::vector<float> projection_data(selected_examples.size());
+//   auto startCPUEvalprep = std::chrono::high_resolution_clock::now();
+//   for (int i = 0; i < selected_examples.size(); ++i) {
+//         projection_data[i] = gpu_projection_values[proj_idx * selected_examples.size() + i];
+//     }
+//   auto endCPUEvalprep = std::chrono::high_resolution_clock::now();
+//   std::chrono::duration<double, std::milli> evalprep_duration = endCPUEvalprep - startCPUEvalprep;
+//   totalCPUEval += evalprep_duration.count();
+//     if constexpr (ALLOW_EMPTY_PROJECTIONS) {
+//         // Skip empty projections, like Treeple
+//       if (projection_col_idx[proj_idx].empty()) continue;}
+
+//   ASSIGN_OR_RETURN(
+//           const auto split_result,
+//           EvaluateProjection(dt_config, label_stats, dense_example_idxs, selected_weights,
+//                             selected_labels, projection_span, internal_config,//change to gpu_projection_values
+//                             projection_col_idx[proj_idx].front(), //change to projection_col_idx
+//                             constraints, monotonic,
+//                             best_condition, cache, random// random needed for Histogramming
+//                           ));
+//       if (split_result == SplitSearchResult::kBetterSplitFound) {
+//         best_projection = current_projections[proj_idx];
+//         //best_proj = proj_idx;
+//         best_threshold0 = best_condition->condition().higher_condition().threshold();
+//         best_proj0 = proj_idx;
+
+//       }
+//   printf("CPU Best Projection: %d\n", best_proj0);
+//   printf("CPU Best Threshold: %f\n", best_threshold0);
+//   LOG(INFO) << "Best condition selected CPU:\n"
+//               << best_condition->DebugString();
+// }
+
+// /* #endregion */
+
+
+/////////////////////Exact Width Histogram Split Evaluation on GPU//////////////////////////
+if (dt_config.numerical_split().type() == proto::NumericalSplit::HISTOGRAM_EQUAL_WIDTH) {
+    printf("Using GPU for Histogram Equal Width Split Evaluation\n");
+    int num_proj = projection_col_idx.size();
+
+    float* d_min_vals = nullptr;
+    float* d_max_vals = nullptr;
+    float* d_bin_widths = nullptr;
+    int* d_hist_class0 = nullptr;
+    int* d_hist_class1 = nullptr;
+    int* d_hist_class2 = nullptr;
+    int total_bins = dt_config.numerical_split().num_candidates() + 1;// YDF convention
+    
+    BuildExactWidthHistogram(d_col_add_projected, 
+                             d_selected_examples,
+                             yggdrasil_decision_forests::dataset::d_global_labels_data,
+                             &d_min_vals, 
+                             &d_max_vals,
+                             &d_bin_widths,
+                             &d_hist_class0,
+                             &d_hist_class1,
+                             &d_hist_class2,
+                             selected_examples.size(),
+                             dt_config.numerical_split().num_candidates(),
+                             projection_col_idx.size()
+                            );
+/////////////////////////Gini Split Evaluation from Histograms///////////////////////////
+    // std::vector<int> h_best_gini_bin_out(num_proj);
+    // std::vector<float> h_best_gini_threshold_out(num_proj);
+    // std::vector<float> h_best_gini_gain_out(num_proj);
+    // int best_gini_proj = -1;
+    // double elapsed_gini_ms = 0.0;
+    // bool verbose_gini = false;
+    // FindBestGiniSplit (d_hist_class2,
+    //                    d_hist_class1,
+    //                    d_hist_class0,
+    //                    d_min_vals,
+    //                    d_bin_widths,
+    //                    num_proj,
+    //                    total_bins,
+    //                    &best_gini_proj,
+    //                    h_best_gini_bin_out.data(),
+    //                    h_best_gini_gain_out.data(),
+    //                    h_best_gini_threshold_out.data(),
+    //                    elapsed_gini_ms,
+    //                    verbose_gini);// Evaluate splits from histograms
+
+    // if (best_gini_proj != -1) {
+    //     printf("Kernel Best Projection: %d\n", best_gini_proj);
+    //     printf("Kernel Best Gain: %f\n", h_best_gini_gain_out[best_gini_proj]);
+    //     printf("Kernel Best Threshold: %f\n", h_best_gini_threshold_out[best_gini_proj]);
+    //     printf("Kernel Best Bin index: %d\n", h_best_gini_bin_out[best_gini_proj]);
+    // } else {
+    //     printf("No valid projection found.\n");
+    // }
+    ////////////////////////////////////////////////////////////////////////////////////////
+/////////////////////////Entropy Split Evaluation from Histograms///////////////////////////
+    std::vector<int> h_best_entropy_bin_out(num_proj);
+    std::vector<float> h_best_entropy_threshold_out(num_proj);
+    std::vector<float> h_best_entropy_gain_out(num_proj);
+    std::vector<int> h_num_pos_examples_out(num_proj);
+    int best_entropy_proj = -1;
+    double elapsed_entropy_ms = 0.0;
+    bool verbose_entropy = false;
+    FindBestEntropySplit (d_hist_class2,
+                          d_hist_class1,
+                          d_hist_class0,
+                          d_min_vals,
+                          d_bin_widths,
+                          num_proj,
+                          total_bins,
+                          selected_examples.size(),
+                          &best_entropy_proj,
+                          h_best_entropy_bin_out.data(),
+                          h_best_entropy_gain_out.data(),
+                          h_best_entropy_threshold_out.data(),
+                          h_num_pos_examples_out.data(),
+                          elapsed_entropy_ms,
+                          verbose_entropy);
+    // if (best_entropy_proj != -1) {
+    //     printf("Kernel Best Projection: %d\n", best_entropy_proj);
+    //     printf("Kernel Best Gain: %f\n", h_best_entropy_gain_out[best_entropy_proj]);
+    //     printf("Kernel Best Threshold: %f\n", h_best_entropy_threshold_out[best_entropy_proj]);
+    //     printf("Kernel Best Bin index: %d\n", h_best_entropy_bin_out[best_entropy_proj]);
+    //     printf("Kernel Num Pos Examples: %d\n", h_num_pos_examples_out[best_entropy_proj]);
+    // } else {
+    //     printf("No valid projection found.\n");
+    // } 
+    ////////////////////////////////////////////////////////////////////////////////////////
+    //printf("Setting up best condition from Histogram Equal Width Split to YDF\n");
+    best_projection = current_projections[best_entropy_proj];
+    best_condition->mutable_condition()->mutable_higher_condition()->set_threshold(h_best_entropy_threshold_out[best_entropy_proj]);
+    //printf("Attribute idx of best projection: %d \n", best_projection.front().attribute_idx);
+    best_condition->set_attribute(best_projection.front().attribute_idx);
+    best_condition->set_num_training_examples_with_weight(selected_examples.size());
+    best_condition->set_num_training_examples_without_weight(selected_examples.size());
+    best_condition->set_num_pos_training_examples_with_weight(h_num_pos_examples_out[best_entropy_proj]);
+    best_condition->set_num_pos_training_examples_without_weight(h_num_pos_examples_out[best_entropy_proj]);
+    best_condition->set_split_score(h_best_entropy_gain_out[best_entropy_proj]);
+    best_condition->set_na_value(true); //missing go to the right child
+    LOG(INFO) << "Best condition selected GPU:\n"
+              << best_condition->DebugString();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////////////////////////////////////////////////////////////////
+  /* #region ----------  MAIN LOOP  ------------------ */
+  // auto startCPU = std::chrono::high_resolution_clock::now();
+  // for (int proj_idx = 0; proj_idx < num_projections; ++proj_idx) {
+  //     int8_t monotonic = 0;
+
+  //     SampleProjection(config_link.numerical_features(), dt_config,
+  //                     train_dataset.data_spec(), config_link, projection_density,
+  //                     &current_projection, &monotonic, random);
+
+  //     if constexpr (PRINT_PROJECTION_MATRICES) {
+  //       // store the current projection sparsely
+  //       SparseProjection& buf = projection_buffer.emplace_back();
+  //       buf.reserve(current_projection.size());
+  //       for (const auto& feat : current_projection) {
+  //         buf.emplace_back(feat.attribute_idx, feat.weight);
+  //       }
+  //     }
+
+  //     if constexpr (ALLOW_EMPTY_PROJECTIONS) {
+  //       // Skip empty projections, like Treeple
+  //       if (current_projection.empty()) continue;
+  //     }
+
+  //     RETURN_IF_ERROR( // ApplyProjection
+  //       projection_evaluator.Evaluate(current_projection, selected_examples, &projection_values)
+  //     );
+  //     // printf("Projection values from CPU[%d]: \n", proj_idx);
+  //     // for (int i = 0; i < selected_examples.size(); i++) {
+  //     //   printf("%f ", projection_values[i]);        
+  //     // }
+  //     // std::cout << std::endl;
+
+  //     ASSIGN_OR_RETURN(
+  //         const auto split_result,
+  //         EvaluateProjection(dt_config, label_stats, dense_example_idxs, selected_weights,
+  //                           selected_labels, projection_values, internal_config,
+  //                           current_projection.front().attribute_idx,
+  //                           constraints, monotonic,
+  //                           best_condition, cache, random// random needed for Histogramming
+  //                         ));
+  //         //printf("current projection front: %d\n", current_projection.front().attribute_idx);
+  //         // printf("projection values: ");
+  //         // for (int i = 0; i < projection_values.size(); i++) {
+  //         //     printf("%f ", projection_values[i]);        
+  //         // }
+  //         // std::cout << std::endl; 
+
+  //     if (split_result == SplitSearchResult::kBetterSplitFound) {
+  //       best_projection = current_projection;
+  //       best_threshold = best_condition->condition().higher_condition().threshold();
+  //     }
+  //   }
+  // printf("best_threshold: %f\n", best_threshold);
+  // auto endCPU = std::chrono::high_resolution_clock::now();
+  // std::chrono::duration<double, std::milli> cpu_duration = endCPU - startCPU;
+  // printf("CPU Projection Time taken: %f ms\n", cpu_duration.count());
+  // LOG(INFO) << "Best condition selected:\n"
+  //         << best_condition->DebugString();
+  /* #endregion */
+  
+ ///////////////////////////////////////////////////////////////////////////////////////// 
+
+  /* #region update Best Threshold & Projection */
+
+  // Save projection matrix to file if desired
+  if constexpr (PRINT_PROJECTION_MATRICES) {
+      std::ofstream log("benchmarks/results/ydf_projection_matrices/projection_matrices.txt",
+                        std::ios::app);
+
+      log << "Node " << node_counter++ << " | "
+          << projection_buffer.size() << " projections\n";
+
+      // “edge-list” layout :  projection_id  feature_id  weight
+      for (size_t p = 0; p < projection_buffer.size(); ++p) {
+        for (const auto& [idx, w] : projection_buffer[p]) {
+          log << p << ' ' << idx << ' ' << w << '\n';
+        }
+      }
+      log << '\n';
+    }
+
+  if (!best_projection.empty()) {
+    RETURN_IF_ERROR(SetCondition(best_projection, best_threshold,
+                                 train_dataset.data_spec(), best_condition));
+
+    return true;
+  }
+  
+  return false;
+
+  /* #endregion */
+}
+    
+struct ScoreAndThreshold {
+  float score;
+  float threshold;
+};
+
+
+template <typename LabelStats, typename Labels>
+absl::StatusOr<SplitSearchResult> EvaluateProjection(
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const LabelStats& label_stats,
+    const absl::Span<const UnsignedExampleIdx> dense_example_idxs,
+    const std::vector<float>& selected_weights, const Labels& selected_labels,
+    const absl::Span<const float> projection_values,
+    const InternalTrainConfig& internal_config, const int first_attribute_idx,
+    const NodeConstraints& constraints, int8_t monotonic_direction,
+    proto::NodeCondition* condition, SplitterPerThreadCache* cache,
+    utils::RandomEngine* random) {
+  CHRONO_SCOPE(::yggdrasil_decision_forests::chrono_prof::kEvaluateProjection);
+  InternalTrainConfig effective_internal_config = internal_config;
+
+  // Choose sorting strategy
+  effective_internal_config.override_sorting_strategy =
+      proto::DecisionTreeTrainingConfig::Internal::SortingStrategy::
+          DecisionTreeTrainingConfig_Internal_SortingStrategy_IN_NODE;
+
+  const UnsignedExampleIdx min_num_obs =
+      dt_config.in_split_min_examples_check() ? dt_config.min_examples() : 1;
+
+  // Projection are never missing.
+  const float na_replacement = 0;
+#ifndef NDEBUG
+// Ariel - this grows linearly w/ proj_vals, but not executed in production! Only shows up in Intel Profiler - Ignore
+  for (const float v : projection_values) { DCHECK(!std::isnan(v)); }
+#endif
+
+  // Find a good split in the current_projection.
+  SplitSearchResult result;
+  if constexpr (is_same<LabelStats, ClassificationLabelStats>::value) {
+
+    // Histogram for big data, otherwise do Exact Splits
+    if (dt_config.numerical_split().type() == proto::NumericalSplit::EXACT) {
+    ASSIGN_OR_RETURN(
+        result,
+        FindSplitLabelClassificationFeatureNumericalCart(
+            dense_example_idxs, selected_weights,
+            projection_values, // Ariel: vector?
+            selected_labels, label_stats.num_label_classes, na_replacement,
+            min_num_obs, dt_config, label_stats.label_distribution,
+            first_attribute_idx, effective_internal_config, condition, cache));
+    }
+    else {
+      ASSIGN_OR_RETURN(
+          result,
+          FindSplitLabelClassificationFeatureNumericalHistogram(
+              dense_example_idxs, selected_weights, projection_values,
+              selected_labels, label_stats.num_label_classes, na_replacement,
+              min_num_obs, dt_config, label_stats.label_distribution,
+              first_attribute_idx, random, condition));
+    }
+  }
+
+  /* #region Non-Numerical Methods */
+  else if constexpr (is_same<LabelStats,
+                               RegressionHessianLabelStats>::value)
+    {
+    if (!selected_weights.empty()) {
+      ASSIGN_OR_RETURN(
+          result,
+          FindSplitLabelHessianRegressionFeatureNumericalCart<
+              /*weighted=*/true>(
+              dense_example_idxs, selected_weights, projection_values,
+              selected_labels.gradient_data, selected_labels.hessian_data,
+              na_replacement, min_num_obs, dt_config, label_stats.sum_gradient,
+              label_stats.sum_hessian, label_stats.sum_weights,
+              first_attribute_idx, effective_internal_config, constraints,
+              monotonic_direction, condition, cache));
+
+    } else {
+      ASSIGN_OR_RETURN(
+          result,
+          FindSplitLabelHessianRegressionFeatureNumericalCart<
+              /*weighted=*/false>(
+              dense_example_idxs, selected_weights, projection_values,
+              selected_labels.gradient_data, selected_labels.hessian_data,
+              na_replacement, min_num_obs, dt_config, label_stats.sum_gradient,
+              label_stats.sum_hessian, label_stats.sum_weights,
+              first_attribute_idx, effective_internal_config, constraints,
+              monotonic_direction, condition, cache));
+    }
+  } else if constexpr (is_same<LabelStats, RegressionLabelStats>::value) {
+    if (!selected_weights.empty()) {
+      ASSIGN_OR_RETURN(
+          result,
+          FindSplitLabelRegressionFeatureNumericalCart</*weighted=*/true>(
+              dense_example_idxs, selected_weights, projection_values,
+              selected_labels, na_replacement, min_num_obs, dt_config,
+              label_stats.label_distribution, first_attribute_idx,
+              effective_internal_config, condition, cache));
+    } else {
+      ASSIGN_OR_RETURN(
+          result,
+          FindSplitLabelRegressionFeatureNumericalCart</*weighted=*/false>(
+              dense_example_idxs, selected_weights, projection_values,
+              selected_labels, na_replacement, min_num_obs, dt_config,
+              label_stats.label_distribution, first_attribute_idx,
+              effective_internal_config, condition, cache));
+    }
+
+    /* #endregion */
+  } else {
+    static_assert(!is_same<LabelStats, LabelStats>::value, "Not implemented.");
+  }
+
+  return result;
+}
+
+
+/* #region EvaluateProjection Irrelevant Alternatives */
+
+template absl::StatusOr<SplitSearchResult>
+EvaluateProjection<ClassificationLabelStats, std::vector<int32_t>>(
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const ClassificationLabelStats& label_stats,
+    const absl::Span<const UnsignedExampleIdx> dense_example_idxs,
+    const std::vector<float>& selected_weights,
+    const std::vector<int32_t>& selected_labels,
+    const absl::Span<const float> projection_values,
+    const InternalTrainConfig& internal_config, const int first_attribute_idx,
+    const NodeConstraints& constraints, int8_t monotonic_direction,
+    proto::NodeCondition* condition, SplitterPerThreadCache* cache,
+    utils::RandomEngine* random);
+
+template absl::StatusOr<SplitSearchResult>
+EvaluateProjection<RegressionLabelStats, std::vector<float>>(
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const RegressionLabelStats& label_stats,
+    const absl::Span<const UnsignedExampleIdx> dense_example_idxs,
+    const std::vector<float>& selected_weights,
+    const std::vector<float>& selected_labels,
+    const absl::Span<const float> projection_values,
+    const InternalTrainConfig& internal_config, const int first_attribute_idx,
+    const NodeConstraints& constraints, int8_t monotonic_direction,
+    proto::NodeCondition* condition, SplitterPerThreadCache* cache,
+    utils::RandomEngine* random);
+
+template absl::StatusOr<SplitSearchResult>
+EvaluateProjection<RegressionHessianLabelStats, GradientAndHessian>(
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const RegressionHessianLabelStats& label_stats,
+    const absl::Span<const UnsignedExampleIdx> dense_example_idxs,
+    const std::vector<float>& selected_weights,
+    const GradientAndHessian& selected_labels,
+    const absl::Span<const float> projection_values,
+    const InternalTrainConfig& internal_config, const int first_attribute_idx,
+    const NodeConstraints& constraints, int8_t monotonic_direction,
+    proto::NodeCondition* condition, SplitterPerThreadCache* cache,
+    utils::RandomEngine* random);
+
+
+template <typename LabelStats, typename Labels>
+absl::Status EvaluateProjectionAndSetCondition(
+    const dataset::proto::DataSpecification& dataspec,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const LabelStats& label_stats,
+    const absl::Span<const UnsignedExampleIdx> dense_example_idxs,
+    const std::vector<float>& selected_weights, const Labels& selected_labels,
+    const absl::Span<const float> projection_values,
+    const Projection& projection, const InternalTrainConfig& internal_config,
+    const int first_attribute_idx, proto::NodeCondition* condition,
+    SplitterPerThreadCache* cache,
+    utils::RandomEngine* random) {
+  ASSIGN_OR_RETURN(
+      const auto result,
+      EvaluateProjection(dt_config, label_stats, dense_example_idxs,
+                         selected_weights, selected_labels, projection_values,
+                         internal_config, first_attribute_idx,
+                         /*constraints=*/{}, /*monotonic_direction=*/0,
+                         condition, cache, random));
+
+  if (result == SplitSearchResult::kBetterSplitFound) {
+    RETURN_IF_ERROR(SetCondition(
+        projection, condition->condition().higher_condition().threshold(),
+        dataspec, condition));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status SolveLDA(const proto::DecisionTreeTrainingConfig& dt_config,
+                      const ProjectionEvaluator& projection_evaluator,
+                      const std::vector<int>& selected_features,
+                      const int num_classes, const std::vector<int32_t>& labels,
+                      const std::vector<float>& weights, Projection* projection,
+                      utils::RandomEngine* random) {
+  // TODO: Cache.
+  LDACache lda_cache;
+  RETURN_IF_ERROR(lda_cache.ComputeClassification(
+      dt_config, projection_evaluator, selected_features, num_classes, labels,
+      weights));
+  const auto& sb = lda_cache.FullSB();
+  const auto& sw = lda_cache.FullSW();
+  const int num_features = selected_features.size();
+  const Eigen::Map<const Eigen::MatrixXd> eg_sw(sw.data(), num_features,
+                                                num_features);
+  const Eigen::Map<const Eigen::MatrixXd> eg_sb(sb.data(), num_features,
+                                                num_features);
+
+  // Inverse the SW matrice.
+  Eigen::PartialPivLU<Eigen::MatrixXd> invert_solver(eg_sw);
+  if (invert_solver.determinant() == 0) {
+    // The matrix is not invertible.
+    return absl::OkStatus();
+  }
+  const auto eg_w = invert_solver.inverse() * eg_sb;
+
+  // Get the eigenvalues / vectors.
+  Eigen::EigenSolver<Eigen::MatrixXd> eigen_solver(eg_w, true);
+
+  if (eigen_solver.info() != Eigen::Success) {
+    return absl::OkStatus();
+  }
+
+  const auto& eigenvalues = eigen_solver.eigenvalues();
+  const auto& eigenvectors = eigen_solver.eigenvectors();
+
+  // Get the largest eigenvalue / vector.
+  int arg_abs_max = -1;
+  double abs_max = 0;
+  for (int i = 0; i < num_features; i++) {
+    const auto value = std::abs(eigenvalues(i).real());
+    if (value > abs_max) {
+      arg_abs_max = i;
+      abs_max = value;
+    }
+  }
+  if (arg_abs_max == -1) {
+    return absl::OkStatus();
+  }
+
+  // Convert the top eigen vector into a projection.
+  projection->clear();
+  for (int i = 0; i < num_features; i++) {
+    const float vector = eigenvectors(i, arg_abs_max).real();
+    if (vector == 0) {
+      continue;
+    }
+    projection->push_back({selected_features[i], vector});
+  }
+
+  return absl::OkStatus();
+}
+
+template <typename LabelStats, typename Labels>
+absl::Status EvaluateMHLDCandidates(
+    const dataset::proto::DataSpecification& dataspec,
+    const std::vector<std::vector<int>>& candidates,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const LabelStats& label_stats,
+    const absl::Span<const UnsignedExampleIdx> dense_example_idxs,
+    const std::vector<float>& selected_weights, const Labels& selected_labels,
+    const InternalTrainConfig& internal_config,
+    const ProjectionEvaluator& projection_evaluator,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    std::vector<proto::NodeCondition>* conditions,
+    SplitterPerThreadCache* cache, utils::RandomEngine* random) {
+  // TODO: Multi-thread
+  conditions->assign(candidates.size(), {});
+  auto& projection_values = cache->projection_values;
+
+  for (int candidate_idx = 0; candidate_idx < candidates.size();
+       candidate_idx++) {
+    const auto& candidate = candidates[candidate_idx];
+    auto& condition = (*conditions)[candidate_idx];
+
+    if (candidate.empty()) {
+      return absl::InternalError("No candidates");
+    } else if (candidate.size() == 1) {
+      const auto attribute_idx = candidate.front();
+
+      // Extract attribute value
+      RETURN_IF_ERROR(projection_evaluator.ExtractAttribute(
+          attribute_idx, selected_examples, &projection_values));
+
+      RETURN_IF_ERROR(EvaluateProjectionAndSetCondition(
+          dataspec, dt_config, label_stats, dense_example_idxs,
+          selected_weights, selected_labels, projection_values,
+          {{attribute_idx, 1.f}}, internal_config, attribute_idx, &condition,
+          cache, random));
+    } else {
+      // Find best projection
+      Projection projection;
+      if constexpr (is_same<LabelStats, ClassificationLabelStats>::value) {
+        RETURN_IF_ERROR(SolveLDA(dt_config, projection_evaluator, candidate,
+                                 label_stats.num_label_classes, selected_labels,
+                                 selected_weights, &projection, random));
+      } else {
+        return absl::InvalidArgumentError(
+            "MHLD Oblique splits only available on classification. Use sparse "
+            "oblique splits for other tasks.");
+      }
+
+      if (projection.empty()) {
+        continue;
+      }
+
+      // Compute projection
+      RETURN_IF_ERROR(projection_evaluator.Evaluate(
+          projection, selected_examples, &projection_values));
+
+      // Evaluate projection quality
+      RETURN_IF_ERROR(EvaluateProjectionAndSetCondition(
+          dataspec, dt_config, label_stats, dense_example_idxs,
+          selected_weights, selected_labels, projection_values, projection,
+          internal_config, candidate.front(), &condition, cache, random));
+    }
+  }
+
+  return absl::OkStatus();
+}
+
+
+/* #endregion */
+
+/* #region NonInteresting semaphore functions for choosing MHLD or Regular Oblique, based on user call */
+
+absl::StatusOr<std::vector<int>> SampleAttributes(
+    const model::proto::TrainingConfigLinking& config_link,
+    const model::proto::TrainingConfig& config,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    utils::RandomEngine* random) {
+      // Is this the Bootstrapped data per-feature access? Or MHLD specific?
+  std::vector<int> candidate_attributes{
+      config_link.numerical_features().begin(),
+      config_link.numerical_features().end()};
+
+  if (dt_config.mhld_oblique_split().sample_attributes()) {
+    std::shuffle(candidate_attributes.begin(), candidate_attributes.end(),
+                 *random);
+
+    const int num_attributes_to_test = NumAttributesToTest(
+        dt_config, config_link.numerical_features_size(), config.task());
+    if (num_attributes_to_test < 0 ||
+        num_attributes_to_test > candidate_attributes.size()) {
+      return absl::InternalError("Wrong number of attributes to test");
+    }
+
+    candidate_attributes.resize(num_attributes_to_test);
+    std::sort(candidate_attributes.begin(), candidate_attributes.end());
+  }
+
+  return candidate_attributes;
+}
+
+template <typename LabelStats>
+absl::StatusOr<bool> FindBestConditionMHLDObliqueTemplate(
+    const dataset::VerticalDataset& train_dataset,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    const std::vector<float>& weights,
+    const model::proto::TrainingConfig& config,
+    const model::proto::TrainingConfigLinking& config_link,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const proto::Node& parent, const InternalTrainConfig& internal_config,
+    const LabelStats& label_stats,
+    const std::optional<int>& override_num_projections,
+    proto::NodeCondition* best_condition, utils::RandomEngine* random,
+    SplitterPerThreadCache* cache) {
+  if (config_link.numerical_features().empty()) {
+    return false;
+  }
+
+  ProjectionEvaluator projection_evaluator(train_dataset,
+                                           config_link.numerical_features());
+
+  // TODO: Cache.
+  const auto selected_labels = ExtractLabels(label_stats, selected_examples);
+  std::vector<float> selected_weights;
+  if (!weights.empty()) {
+    selected_weights = Extract(weights, selected_examples);
+  }
+
+  std::vector<UnsignedExampleIdx> dense_example_idxs(selected_examples.size());
+  std::iota(dense_example_idxs.begin(), dense_example_idxs.end(), 0);
+
+  std::vector<int> selected_features;
+  ASSIGN_OR_RETURN(std::vector<int> candidate_features,
+                   SampleAttributes(config_link, config, dt_config, random));
+  std::vector<std::vector<int>> round_candidates;
+  std::vector<float> round_scores;
+  std::vector<proto::NodeCondition> round_conditions;
+
+  float global_best_score = best_condition->split_score();
+  printf("Initial global best score: %f\n", global_best_score);
+  bool found_better_global = false;
+
+  const int num_rounds =
+      std::min(static_cast<int>(candidate_features.size()),
+               dt_config.mhld_oblique_split().max_num_attributes());
+
+  for (int round_idx = 0; round_idx < num_rounds; round_idx++) {
+    if (candidate_features.empty()) {
+      // No more features to try.
+      continue;
+    }
+
+    // Compute the sets of set of features to evaluate.
+    round_candidates.clear();
+    for (const auto candidate_feature : candidate_features) {
+      round_candidates.push_back(selected_features);
+      round_candidates.back().push_back(candidate_feature);
+      std::sort(round_candidates.back().begin(), round_candidates.back().end());
+    }
+
+    // Evaluate
+    RETURN_IF_ERROR(EvaluateMHLDCandidates(
+        train_dataset.data_spec(), round_candidates, dt_config, label_stats,
+        dense_example_idxs, selected_weights, selected_labels, internal_config,
+        projection_evaluator, selected_examples, &round_conditions, cache,
+        random));
+    DCHECK_EQ(round_conditions.size(), round_candidates.size());
+
+    // Find the best local and global projection.
+    float round_best_score = 0;
+    int round_best_candidate_idx = -1;
+    for (int candidate_idx = 0; candidate_idx < round_candidates.size();
+         candidate_idx++) {
+      const float score = round_conditions[candidate_idx].split_score();
+
+      if (std::isnan(score)) {
+        continue;
+      }
+      if (score > round_best_score) {
+        round_best_score = score;
+        round_best_candidate_idx = candidate_idx;
+      }
+      if (score > global_best_score) {
+        global_best_score = score;
+        *best_condition = round_conditions[candidate_idx];
+        found_better_global = true;
+      }
+    }
+
+    if (round_best_candidate_idx == -1) {
+      // No local improvement.
+      continue;
+    }
+
+    selected_features.push_back(candidate_features[round_best_candidate_idx]);
+    candidate_features.erase(candidate_features.begin() +
+                             round_best_candidate_idx);
+  }
+
+  return found_better_global;
+}
+
+
+
+absl::StatusOr<bool> FindBestConditionOblique(
+    const dataset::VerticalDataset& train_dataset,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    const std::vector<float>& weights,
+    const model::proto::TrainingConfig& config,
+    const model::proto::TrainingConfigLinking& config_link,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const proto::Node& parent, const InternalTrainConfig& internal_config,
+    const ClassificationLabelStats& label_stats,
+    const std::optional<int>& override_num_projections,
+    proto::NodeCondition* best_condition, utils::RandomEngine* random,
+    SplitterPerThreadCache* cache) {
+  switch (dt_config.split_axis_case()) {
+    case proto::DecisionTreeTrainingConfig::kSparseObliqueSplit:
+      // a.k.a SPORF
+      return FindBestConditionSparseObliqueTemplate<ClassificationLabelStats>(
+          train_dataset, selected_examples, weights, config, config_link,
+          dt_config, parent, internal_config, label_stats,
+          override_num_projections, {}, best_condition, random, cache);
+    case proto::DecisionTreeTrainingConfig::kMhldObliqueSplit:
+      return FindBestConditionMHLDObliqueTemplate<ClassificationLabelStats>(
+          train_dataset, selected_examples, weights, config, config_link,
+          dt_config, parent, internal_config, label_stats,
+          override_num_projections, best_condition, random, cache);
+    case proto::DecisionTreeTrainingConfig::SPLIT_AXIS_NOT_SET:
+    case proto::DecisionTreeTrainingConfig::kAxisAlignedSplit:
+      return absl::InvalidArgumentError("Oblique split expected");
+  }
+}
+
+absl::StatusOr<bool> FindBestConditionOblique(
+    const dataset::VerticalDataset& train_dataset,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    const std::vector<float>& weights,
+    const model::proto::TrainingConfig& config,
+    const model::proto::TrainingConfigLinking& config_link,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const proto::Node& parent, const InternalTrainConfig& internal_config,
+    const RegressionHessianLabelStats& label_stats,
+    const std::optional<int>& override_num_projections,
+    const NodeConstraints& constraints, proto::NodeCondition* best_condition,
+    utils::RandomEngine* random, SplitterPerThreadCache* cache) {
+  switch (dt_config.split_axis_case()) {
+    case proto::DecisionTreeTrainingConfig::kSparseObliqueSplit:
+      return FindBestConditionSparseObliqueTemplate<
+          RegressionHessianLabelStats>(
+          train_dataset, selected_examples, weights, config, config_link,
+          dt_config, parent, internal_config, label_stats,
+          override_num_projections, constraints, best_condition, random, cache);
+    case proto::DecisionTreeTrainingConfig::kMhldObliqueSplit:
+      return FindBestConditionMHLDObliqueTemplate<RegressionHessianLabelStats>(
+          train_dataset, selected_examples, weights, config, config_link,
+          dt_config, parent, internal_config, label_stats,
+          override_num_projections, best_condition, random, cache);
+    case proto::DecisionTreeTrainingConfig::SPLIT_AXIS_NOT_SET:
+    case proto::DecisionTreeTrainingConfig::kAxisAlignedSplit:
+      return absl::InvalidArgumentError("Oblique split expected");
+  }
+}
+
+absl::StatusOr<bool> FindBestConditionOblique(
+    const dataset::VerticalDataset& train_dataset,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    const std::vector<float>& weights,
+    const model::proto::TrainingConfig& config,
+    const model::proto::TrainingConfigLinking& config_link,
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const proto::Node& parent, const InternalTrainConfig& internal_config,
+    const RegressionLabelStats& label_stats,
+    const std::optional<int>& override_num_projections,
+    proto::NodeCondition* best_condition, utils::RandomEngine* random,
+    SplitterPerThreadCache* cache) {
+  switch (dt_config.split_axis_case()) {
+    case proto::DecisionTreeTrainingConfig::kSparseObliqueSplit:
+      return FindBestConditionSparseObliqueTemplate<RegressionLabelStats>(
+          train_dataset, selected_examples, weights, config, config_link,
+          dt_config, parent, internal_config, label_stats,
+          override_num_projections, {}, best_condition, random, cache);
+    case proto::DecisionTreeTrainingConfig::kMhldObliqueSplit:
+      return FindBestConditionMHLDObliqueTemplate<RegressionLabelStats>(
+          train_dataset, selected_examples, weights, config, config_link,
+          dt_config, parent, internal_config, label_stats,
+          override_num_projections, best_condition, random, cache);
+    case proto::DecisionTreeTrainingConfig::SPLIT_AXIS_NOT_SET:
+    case proto::DecisionTreeTrainingConfig::kAxisAlignedSplit:
+      return absl::InvalidArgumentError("Oblique split expected");
+  }
+}
+
+/* #endregion */
+
+namespace internal {
+
+void SampleProjection(const absl::Span<const int>& features,
+                      const proto::DecisionTreeTrainingConfig& dt_config,
+                      const dataset::proto::DataSpecification& data_spec,
+                      const model::proto::TrainingConfigLinking& config_link,
+                      const float projection_density,
+                      internal::Projection* projection,
+                      int8_t* monotonic_direction,
+                      utils::RandomEngine* random) {
+  CHRONO_SCOPE(
+    ::yggdrasil_decision_forests::chrono_prof::kSampleProjection);
+  *monotonic_direction = 0;
+  projection->clear();
+  if constexpr (SLOW_SAMPLE_PROJECTIONS) {
+    projection->reserve(projection_density * features.size());
+  }
+  std::uniform_real_distribution<float> unif01;
+  std::uniform_real_distribution<float> unif1m1(-1.f, 1.f);
+  const auto& oblique_config = dt_config.sparse_oblique_split();
+
+  const auto gen_weight = [&](const int feature) -> float {
+    float weight = unif1m1(*random);
+    switch (oblique_config.weights_case()) {
+      case (proto::DecisionTreeTrainingConfig::SparseObliqueSplit::WeightsCase::
+                kBinary): {
+        weight = (weight >= 0) ? 1.f : -1.f;
+        break;
+      }
+      case (proto::DecisionTreeTrainingConfig::SparseObliqueSplit::WeightsCase::
+                kPowerOfTwo): {
+        float sign = (weight >= 0) ? 1.f : -1.f;
+        int exponent =
+            absl::Uniform<int>(absl::IntervalClosed, *random,
+                               oblique_config.power_of_two().min_exponent(),
+                               oblique_config.power_of_two().max_exponent());
+        weight = sign * std::pow(2, exponent);
+        break;
+      }
+      case (proto::DecisionTreeTrainingConfig::SparseObliqueSplit::WeightsCase::
+                kInteger): {
+        weight = absl::Uniform(absl::IntervalClosed, *random,
+                               oblique_config.integer().minimum(),
+                               oblique_config.integer().maximum());
+        break;
+      }
+      default: {
+        // Return continuous weights.
+        break;
+      }
+    }
+
+    if (config_link.per_columns_size() > 0 &&
+        config_link.per_columns(feature).has_monotonic_constraint()) {
+      const bool direction_increasing =
+          config_link.per_columns(feature).monotonic_constraint().direction() ==
+          model::proto::MonotonicConstraint::INCREASING;
+      if (direction_increasing == (weight < 0)) {
+        weight = -weight;
+      }
+      // As soon as one selected feature is monotonic, the oblique split
+      // becomes monotonic.
+      *monotonic_direction = 1;
+    }
+
+    const auto& spec = data_spec.columns(feature).numerical();
+    switch (oblique_config.normalization()) {
+      case proto::DecisionTreeTrainingConfig::SparseObliqueSplit::NONE:
+        return weight;
+      case proto::DecisionTreeTrainingConfig::SparseObliqueSplit::
+          STANDARD_DEVIATION:
+        return weight / std::max(1e-6, spec.standard_deviation());
+      case proto::DecisionTreeTrainingConfig::SparseObliqueSplit::MIN_MAX:
+        return weight / std::max(1e-6f, spec.max_value() - spec.min_value());
+    }
+  };
+
+#ifndef NDEBUG  // Keep DCHECK_EQ from for feature : features
+  for (const auto feature : features) {
+    DCHECK_EQ(data_spec.columns(feature).type(), dataset::proto::NUMERICAL);
+  }
+#endif
+
+  if constexpr (SLOW_SAMPLE_PROJECTIONS) {
+    for (const auto feature : features) {
+      if (unif01(*random) < projection_density) {
+        projection->push_back({feature, gen_weight(feature)});
+      }
+    }
+  }
+  else {
+    std::binomial_distribution<size_t> binom(features.size(), projection_density);
+
+    // Expectation[Binomial(p,projection_density)] = num_selected_features
+    const size_t num_selected_features = binom(*random);
+
+    // TODO: Try std::bitmap
+    absl::btree_set<size_t> picked_idx;
+
+    // Floyd's sampler to select k indices uniformly
+    for (size_t j = features.size() - num_selected_features; j < features.size();
+        ++j) {
+      size_t t = absl::Uniform<size_t>(*random, 0, j + 1);
+      if (!picked_idx.insert(t).second) picked_idx.insert(j);
+    }
+
+    projection->reserve(projection_density * features.size());
+    // O(k) minimal pass to fill in those indices
+    for (const auto idx : picked_idx) {
+      projection->push_back({features[idx], gen_weight(features[idx])});
+    }
+  }
+
+  // Treeple allows empty projections, which are useless. This is for consistency checks
+  if constexpr (! ALLOW_EMPTY_PROJECTIONS) {
+  if (projection->empty()) {
+    std::uniform_int_distribution<int> unif_feature_idx(0, features.size() - 1);
+    projection->push_back(
+        {/*.attribute_idx =*/features[unif_feature_idx(*random)],
+         /*.weight =*/1.f});
+  } else if (projection->size() == 1) {
+    projection->front().weight = 1.f;
+  }
+}
+
+  int max_num_features = dt_config.sparse_oblique_split().max_num_features();
+  int cur_num_projections = projection->size();
+
+  if (max_num_features > 0 && cur_num_projections > max_num_features) {
+    internal::Projection resampled_projection;
+    resampled_projection.reserve(max_num_features);
+    // For a small number of features, a boolean vector is more efficient.
+    // Re-evaluate if this becomes a bottleneck.
+    absl::btree_set<size_t> sampled_features;
+    // Floyd's sampling algorithm. TODO could reuse this
+    for (size_t j = cur_num_projections - max_num_features;
+         j < cur_num_projections; j++) {
+      // TODO: Try uint32.
+      size_t t = absl::Uniform<size_t>(*random, 0, j + 1);
+      if (!sampled_features.insert(t).second) {
+        // t was already sampled, so insert j instead.
+        sampled_features.insert(j);
+        resampled_projection.push_back((*projection)[j]);
+      } else {
+        // t was not yet sampled.
+        resampled_projection.push_back((*projection)[t]);
+      }
+    }
+    *projection = std::move(resampled_projection);
+  }
+}
+
+absl::Status SetCondition(const Projection& projection, const float threshold,
+                          const dataset::proto::DataSpecification& dataspec,
+                          proto::NodeCondition* condition) {
+  if (projection.empty()) {
+    return absl::InternalError("Empty projection");
+  }
+  auto& oblique_condition =
+      *condition->mutable_condition()->mutable_oblique_condition();
+  oblique_condition.set_threshold(threshold);
+  oblique_condition.clear_attributes();
+  oblique_condition.clear_weights();
+  for (const auto& item : projection) {
+    oblique_condition.add_attributes(item.attribute_idx);
+    oblique_condition.add_weights(item.weight);
+    oblique_condition.add_na_replacements(
+        dataspec.columns(item.attribute_idx).numerical().mean());
+  }
+  condition->set_attribute(projection.front().attribute_idx);
+  condition->set_na_value(false);
+  return absl::OkStatus();
+}
+
+
+/* #region LDA-Specific f() */
+
+absl::Status LDACache::ComputeClassification(
+    const proto::DecisionTreeTrainingConfig& dt_config,
+    const ProjectionEvaluator& projection_evaluator,
+    const std::vector<int>& selected_features, const int num_classes,
+    const std::vector<int32_t>& labels, const std::vector<float>& weights,
+    const bool index_features) {
+  // Solve a LDA (Linear Discriminant Analysis) using the Eigenvalue
+  // decomposition approach.
+  //
+  // Based on the section 2 of "Revisiting Classical Multiclass Linear
+  // Discriminant Analysis with a Novel Prototype-based Interpretable
+  // Solution".
+  //
+  // TODO: Experiment with other approaches. For instance, the singular
+  // value decomposition approach.
+
+  const int num_features = selected_features.size();
+  size_ = num_features;
+
+  // Compute the mean of the features (globally and per class).
+  const int shifted_num_classes = num_classes - 1;  // Ignore class 0.
+  DCHECK_GE(shifted_num_classes, 2);
+  // TODO: Cache.
+  std::vector<double> mean_per_feature(selected_features.size(), 0);
+  std::vector<double> mean_per_feature_and_class(
+      selected_features.size() * shifted_num_classes, 0);
+  std::vector<double> weight_per_class(shifted_num_classes, 0);
+  double sum_weights = 0;
+
+  for (std::size_t example_idx = 0; example_idx < labels.size();
+       example_idx++) {
+    const int32_t shifted_class = labels[example_idx] - 1;
+    DCHECK_GE(shifted_class, 0);
+    DCHECK_LT(shifted_class, shifted_num_classes);
+    const float weight = (weights.empty()) ? 1.f : weights[example_idx];
+
+    sum_weights += weight;
+    weight_per_class[shifted_class] += weight;
+
+    for (int feature_idx = 0; feature_idx < num_features; feature_idx++) {
+      const float feature_value = projection_evaluator.AttributeValues(
+          selected_features[feature_idx])[example_idx];
+
+      mean_per_feature[feature_idx] += feature_value * weight;
+      mean_per_feature_and_class[feature_idx + shifted_class * num_features] +=
+          feature_value * weight;
+    }
+  }
+
+  if (sum_weights == 0) {
+    return absl::InvalidArgumentError("Null weight");
+  }
+
+  // Normalize the sums into means.
+  DCHECK_GT(sum_weights, 0);
+  const double inv_sum_weights = 1. / sum_weights;
+  for (int feature_idx = 0; feature_idx < num_features; feature_idx++) {
+    mean_per_feature[feature_idx] *= inv_sum_weights;
+
+    for (int shifted_class = 0; shifted_class < shifted_num_classes;
+         shifted_class++) {
+      if (weight_per_class[shifted_class] == 0) {
+        continue;
+      }
+      mean_per_feature_and_class[feature_idx + shifted_class * num_features] /=
+          weight_per_class[shifted_class];
+    }
+  }
+
+  // Compute Sb
+  sb_.assign(num_features * num_features, 0);
+  for (int shifted_class = 0; shifted_class < shifted_num_classes;
+       shifted_class++) {
+    internal::SubtractTransposeMultiplyAdd(
+        weight_per_class[shifted_class],
+        absl::MakeSpan(mean_per_feature_and_class)
+            .subspan(shifted_class * num_features, num_features),
+        absl::MakeSpan(mean_per_feature), sb_);
+  }
+
+  // Compute Sw
+  sw_.assign(num_features * num_features, 0);
+  for (std::size_t example_idx = 0; example_idx < labels.size();
+       example_idx++) {
+    const int shifted_class = labels[example_idx] - 1;
+    DCHECK_GE(shifted_class, 0);
+    const float weight = (weights.empty()) ? 1.f : weights[example_idx];
+
+    internal::SubtractTransposeMultiplyAdd(
+        weight, example_idx, selected_features, projection_evaluator,
+        absl::MakeSpan(mean_per_feature_and_class)
+            .subspan(shifted_class * num_features, num_features),
+        sw_);
+  }
+
+  // Help the matrix to be invertible.
+  for (int i = 0; i < num_features; i++) {
+    sw_[i + num_features * i] += 0.001;
+  }
+
+  if (index_features) {
+    // Index features.
+    const int max_num_features =
+        *std::max_element(selected_features.begin(), selected_features.end());
+    feature_to_idx_.assign(max_num_features + 1, -1);
+    for (int i = 0; i < num_features; i++) {
+      feature_to_idx_[selected_features[i]] = i;
+    }
+  }
+
+  return absl::OkStatus();
+}
+
+// Builds the feature mapping. "mapping[i]" is the index in "sw_" and "sb_" of
+// feature "selected_features[i]".
+absl::Status LDACache::BuildMapping(const std::vector<int>& selected_features,
+                                    std::vector<int>* mapping) const {
+  mapping->resize(selected_features.size());
+  for (size_t i = 0; i < selected_features.size(); i++) {
+    const int j = feature_to_idx_[selected_features[i]];
+    if (j == -1) {
+      return absl::InternalError("Non indexed feature");
+    }
+    (*mapping)[i] = j;
+  }
+  return absl::OkStatus();
+}
+
+absl::Status LDACache::Extract(const std::vector<int>& selected_features,
+                               const std::vector<double>& in,
+                               std::vector<double>* out) const {
+  // TODO: Cache.
+  std::vector<int> mapping;
+  RETURN_IF_ERROR(BuildMapping(selected_features, &mapping));
+  const int num_features = selected_features.size();
+
+  out->resize(num_features * num_features);
+  for (int col = 0; col < num_features; col++) {
+    for (int row = 0; row < num_features; row++) {
+      (*out)[row + col * num_features] =
+          in[mapping[row] + size_ * mapping[col]];
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status LDACache::GetSB(const std::vector<int>& selected_features,
+                             std::vector<double>* out) const {
+  return Extract(selected_features, sb_, out);
+}
+
+absl::Status LDACache::GetSW(const std::vector<int>& selected_features,
+                             std::vector<double>* out) const {
+  return Extract(selected_features, sw_, out);
+}
+
+/* #endregion */
+
+
+ProjectionEvaluator::ProjectionEvaluator(
+    const dataset::VerticalDataset& train_dataset,
+    const google::protobuf::RepeatedField<int32_t>& numerical_features) {
+  DCHECK(!numerical_features.empty());
+
+  const int max_feature_idx =
+      *std::max_element(numerical_features.begin(), numerical_features.end());
+
+  numerical_attributes_.assign(max_feature_idx + 1, nullptr);
+  na_replacement_value_.assign(max_feature_idx + 1, 0.f);
+
+  // Loop over numerical features - select out columns
+  for (const auto attribute_idx : numerical_features) {
+    const auto column_or = train_dataset.ColumnWithCastWithStatus<
+        dataset::VerticalDataset::NumericalColumn>(attribute_idx);
+    constructor_status_.Update(column_or.status());
+    if (!constructor_status_.ok()) { break; }
+
+    numerical_attributes_[attribute_idx] = &column_or.value()->values();
+    na_replacement_value_[attribute_idx] =
+        train_dataset.data_spec().columns(attribute_idx).numerical().mean();
+  }
+}
+
+
+// Takes ~12% of multicore runtime | 4096 x various synthetic n_cols
+// Skip optimizing for now - bigger fish to fry
+absl::Status ProjectionEvaluator::Evaluate(
+    const Projection& projection,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    std::vector<float>* values) const {
+  RETURN_IF_ERROR(constructor_status_);
+  values->resize(selected_examples.size());
+  CHRONO_SCOPE(
+    ::yggdrasil_decision_forests::chrono_prof::kProjectionEvaluate);
+
+  // TODO make these loops in a vector operation
+  // TODO start w/ full dataE
+
+  // TODO Ariel PRIORITY: Show selected_idx and examples_idx - type, domain
+  //    Maybe plot selected_examples as a mask
+  //    selected_examples should be length n at first iteration, then ~n/2, n/4 ...
+
+  // Ariel UPDATE: This consumes <5% of runtime - skip
+
+  // What is this - should be bag indices
+  // Optimization experiment: do this as a vector , then mask out the rows out of bag - values = bag_mask(A+B)
+  for (size_t selected_idx = 0; selected_idx < selected_examples.size(); selected_idx++) {
+    float value = 0;
+    // Ariel this is samples
+    const auto example_idx = selected_examples[selected_idx];
+
+    // Ariel: This is one-per-nonzero in projection vector - optimal
+    for (const auto& item : projection) {
+      // Sanity checks
+      DCHECK_LT(item.attribute_idx, numerical_attributes_.size());
+      DCHECK_GE(item.attribute_idx, 0);
+
+      // TODO Ariel: Move the indirection outside of the loop.
+      const auto* attribute_values = numerical_attributes_[item.attribute_idx];
+
+      DCHECK(attribute_values != nullptr);
+
+      float attribute_value = (*attribute_values)[example_idx];
+      if (std::isnan(attribute_value)) {
+        attribute_value = na_replacement_value_[item.attribute_idx];
+      }
+      value += attribute_value * item.weight; // e.g. x1 - x2 + x3
+    }
+    (*values)[selected_idx] = value;
+  }
+  return absl::OkStatus();
+}
+
+// TODO Important - Loop over Bag, what happens?
+absl::Status ProjectionEvaluator::ExtractAttribute(
+    const int attribute_idx,
+    const absl::Span<const UnsignedExampleIdx> selected_examples,
+    std::vector<float>* values) const {
+  RETURN_IF_ERROR(constructor_status_);
+  values->resize(selected_examples.size());
+  const std::vector<float>& src_values = *numerical_attributes_[attribute_idx];
+  const float na_replacement_value = na_replacement_value_[attribute_idx];
+  for (size_t selected_idx = 0; selected_idx < selected_examples.size();
+       selected_idx++) {
+    const auto example_idx = selected_examples[selected_idx];
+    float value = src_values[example_idx];
+    if (std::isnan(value)) {
+      value = na_replacement_value;
+    }
+    (*values)[selected_idx] = value;
+  }
+  return absl::OkStatus();
+}
+
+
+/* #region SubtractTransposeMultiplyAdd Interesting Kernels! */
+void SubtractTransposeMultiplyAdd(double weight, absl::Span<double> a,
+                                  absl::Span<double> b,
+                                  std::vector<double>& output) {
+  DCHECK_EQ(a.size(), b.size());
+  DCHECK_EQ(b.size() * b.size(), output.size());
+
+  const int n = a.size();
+  for (int i = 0; i < n; i++) {
+    for (int j = 0; j < n; j++) {
+      output[j + i * n] += weight * (a[i] - b[i]) * (a[j] - b[j]);
+    }
+  }
+}
+
+void SubtractTransposeMultiplyAdd(
+    double weight, std::size_t example_idx,
+    const std::vector<int>& selected_features,
+    const ProjectionEvaluator& projection_evaluator, absl::Span<double> b,
+    std::vector<double>& output) {
+  DCHECK_EQ(selected_features.size(), b.size());
+  DCHECK_EQ(b.size() * b.size(), output.size());
+
+  const int n = b.size();
+  for (int i = 0; i < n; i++) {
+    const double x_i =
+        projection_evaluator.AttributeValues(selected_features[i])[example_idx];
+    for (int j = 0; j < n; j++) {
+      const double x_j = projection_evaluator.AttributeValues(
+          selected_features[j])[example_idx];
+      output[j + i * n] += weight * (x_i - b[i]) * (x_j - b[j]);
+    }
+  }
+}
+
+/* #endregion */
+
+}  // namespace internal
+}  // namespace decision_tree
+}  // namespace model
+}  // namespace yggdrasil_decision_forests
